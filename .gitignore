@@ -1,0 +1,11 @@
+node_modules/
+dist/
+logs/
+*.log
+.DS_Store
+# secrets & runtime data — never commit
+.env
+.env.*
+!.env.example
+.wa-auth/
+.wa-media/

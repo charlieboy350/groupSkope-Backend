@@ -1,0 +1,27 @@
+import { Router } from "express"; import { db, newId } from "../lib/db"; import { requireAuth, AuthRequest } from "../middleware/auth";
+import { processCampaign, sendNow } from "../services/campaignProcessor";
+export const campaignsRouter = Router(); campaignsRouter.use(requireAuth);
+campaignsRouter.get("/", async (req: AuthRequest, res) => {
+  const rows = await db("campaigns").where({ organization_id: req.user!.organizationId }).orderBy("created_at", "desc");
+  for (const c of rows) c.deliveries = await db("campaign_deliveries").where({ campaign_id: c.id })
+    .leftJoin("wa_groups", "campaign_deliveries.group_id", "wa_groups.id").select("campaign_deliveries.*", "wa_groups.name as group_name");
+  res.json(rows);
+});
+campaignsRouter.post("/", async (req: AuthRequest, res) => {
+  const { title, body, groupIds, scheduledAt, throttlePerMinute } = req.body ?? {};
+  if (!title || !body || !Array.isArray(groupIds) || !groupIds.length) return res.status(400).json({ error: "title, body, groupIds[] required" });
+  const when = scheduledAt ? new Date(scheduledAt) : null;
+  if (when && isNaN(+when)) return res.status(400).json({ error: "invalid scheduledAt" });
+  if (when && +when < Date.now() - 60_000) return res.status(400).json({ error: "scheduled time is in the past" });
+  const c = { id: newId(), organization_id: req.user!.organizationId, created_by_id: req.user!.id, title, body,
+    scheduled_at: when, status: when ? "SCHEDULED" : "DRAFT", throttle_per_minute: throttlePerMinute || 20 };
+  await db.transaction(async trx => { await trx("campaigns").insert(c);
+    await trx("campaign_deliveries").insert(groupIds.map((groupId: string) => ({ id: newId(), campaign_id: c.id, group_id: groupId }))); });
+  if (!scheduledAt) processCampaign(c.id).catch(() => {}); // send-now: in-process queue
+  res.status(201).json(c);
+});
+campaignsRouter.post("/:id/send", async (req: AuthRequest, res) => {
+  const c = await db("campaigns").where({ id: req.params.id, organization_id: req.user!.organizationId }).first();
+  if (!c) return res.status(404).json({ error: "not_found" });
+  sendNow(c.id).catch(() => {}); res.status(202).json({ queued: true });
+});

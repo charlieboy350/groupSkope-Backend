@@ -1,0 +1,10 @@
+# Local Postgres for development. `name` keeps the original project/volume (groupskope_groupskope_pg)
+# so existing local data survives the move into backend/.
+name: groupskope
+services:
+  db:
+    image: postgres:16-alpine
+    environment: {POSTGRES_USER: groupskope, POSTGRES_PASSWORD: groupskope, POSTGRES_DB: groupskope}
+    ports: ["5432:5432"]
+    volumes: ["groupskope_pg:/var/lib/postgresql/data"]
+volumes: {groupskope_pg: {}}

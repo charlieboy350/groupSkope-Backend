@@ -1,0 +1,154 @@
+import { Router, Request, Response } from "express";
+import { PLANS, PLAN_LIST, PlanId } from "../shared";
+import { db, newId } from "../lib/db";
+import { requireAuth, AuthRequest } from "../middleware/auth";
+import { paddle, paddleCfg, paddleEnabled, verifyPaddleSignature, handlePaddleEvent, topupPacks } from "../services/paddle";
+import { balanceMicros, canSpend, topupCreditMicros, usd, walletCfg, post as walletPost, MICROS } from "../services/wallet";
+import { aiLive, aiProviderLabel } from "../services/ai/AiAgent";
+
+export const billingRouter = Router();
+billingRouter.get("/plans", (_req, res) => res.json(PLAN_LIST));
+billingRouter.use(requireAuth);
+
+const canManage = (req: AuthRequest) => ["OWNER", "PLATFORM_ADMIN"].includes(req.user!.role);
+const sub = (orgId: string) => db("subscriptions").where({ organization_id: orgId }).first();
+const event = (req: AuthRequest, type: string, extra: Record<string, unknown> = {}) =>
+  db("billing_events").insert({ id: newId(), organization_id: req.user!.organizationId, user_id: req.user!.id, type, ...extra });
+const paddleError = (res: Response, e: any) => res.status(502).json({ error: "paddle_error", detail: String(e?.message || e) });
+
+billingRouter.get("/subscription", async (req: AuthRequest, res) => { const s = await sub(req.user!.organizationId); res.json(s && { ...s, planId: s.plan_id }); });
+
+/** Everything the Billing tab needs: subscription, plan, usage, history, and Paddle checkout config. */
+billingRouter.get("/overview", async (req: AuthRequest, res) => {
+  const o = req.user!.organizationId; const s = await sub(o);
+  const monthStart = new Date(); monthStart.setDate(1); monthStart.setHours(0, 0, 0, 0);
+  const count = async (q: any) => Number((await q.count("* as c").first())?.c || 0);
+  const [selectedGroups, messagesThisMonth, campaignsThisMonth, seats, events] = await Promise.all([
+    count(db("wa_groups").where({ organization_id: o, selected: true })),
+    count(db("messages").where({ organization_id: o }).where("created_at", ">=", monthStart)),
+    count(db("campaigns").where({ organization_id: o }).where("created_at", ">=", monthStart)),
+    count(db("users").where({ organization_id: o })),
+    db("billing_events").where({ "billing_events.organization_id": o }).leftJoin("users", "billing_events.user_id", "users.id")
+      .select("billing_events.*", "users.name as user_name").orderBy("billing_events.created_at", "desc").limit(50),
+  ]);
+  const cfg = paddleCfg(); const enabled = paddleEnabled();
+  res.json({
+    organizationId: o,
+    subscription: s && { planId: s.plan_id, status: s.status, currentPeriodEnd: s.current_period_end, cancelAtPeriodEnd: !!s.cancel_at_period_end,
+      provider: s.billing_provider || null, hasPaddleSubscription: !!s.paddle_subscription_id },
+    plan: PLANS[(s?.plan_id || "core_29") as PlanId],
+    usage: { selectedGroups, messagesThisMonth, campaignsThisMonth, seats },
+    events, canManage: canManage(req),
+    // Client token + price ids are public by design (Paddle.js needs them in the browser).
+    paddle: enabled ? { enabled: true, environment: cfg.env, clientToken: cfg.clientToken, prices: cfg.prices } : { enabled: false },
+    wallet: await walletSummary(o),
+  });
+});
+
+
+/** AI wallet block for the Billing tab. Top-up credit estimates use the configured Paddle fee; the real credit uses Paddle's reported fee. */
+async function walletSummary(o: string) {
+  const monthStart = new Date(); monthStart.setDate(1); monthStart.setHours(0, 0, 0, 0);
+  const [bal, spent, txs] = await Promise.all([
+    balanceMicros(o),
+    db("wallet_transactions").where({ organization_id: o, type: "usage" }).where("created_at", ">=", monthStart).sum<{ s: string }[]>("amount_micros as s"),
+    db("wallet_transactions").where({ organization_id: o }).orderBy("created_at", "desc").limit(25),
+  ]);
+  const c = walletCfg();
+  return {
+    balanceUsd: usd(bal), canSpend: await canSpend(o), spentThisMonthUsd: usd(-Number((spent as any)[0]?.s || 0)),
+    markupPercent: c.markupPercent, aiLive: aiLive(), aiProvider: aiProviderLabel(),
+    packs: topupPacks().map(p => ({ ...p, estCreditUsd: Math.floor(usd(topupCreditMicros(p.amountUsd * 100)) * 100) / 100 })),
+    devCredit: !paddleEnabled() && process.env.NODE_ENV !== "production",
+    transactions: txs.map((t: any) => ({ id: t.id, type: t.type, feature: t.feature, description: t.description, model: t.model,
+      amountUsd: usd(Number(t.amount_micros)), balanceAfterUsd: usd(Number(t.balance_after_micros)), createdAt: t.created_at,
+      tokens: t.input_tokens != null ? { input: t.input_tokens, output: t.output_tokens, cacheRead: t.cache_read_tokens, cacheWrite: t.cache_write_tokens } : null,
+      audioSeconds: t.audio_seconds != null ? Number(t.audio_seconds) : null })),
+  };
+}
+
+/** Development only (no Paddle keys, not production): add test credit so the AI robot can be tried. */
+billingRouter.post("/wallet/dev-credit", async (req: AuthRequest, res) => {
+  if (paddleEnabled() || process.env.NODE_ENV === "production") return res.status(403).json({ error: "not_available" });
+  if (!canManage(req)) return res.status(403).json({ error: "only the account owner can add credit" });
+  const after = await walletPost(req.user!.organizationId, { type: "grant", amountMicros: 5 * MICROS, description: "Test credit (development)", userId: req.user!.id });
+  res.json({ balanceUsd: usd(after || 0) });
+});
+
+/** Change plan. Paddle: existing subscription → swap price (prorated now); no subscription → 409 so the UI opens checkout. */
+billingRouter.post("/change-plan", async (req: AuthRequest, res) => {
+  if (!canManage(req)) return res.status(403).json({ error: "only the account owner can change the plan" });
+  const planId = req.body?.planId as PlanId;
+  if (!PLANS[planId]) return res.status(400).json({ error: "unknown plan" });
+  const s = await sub(req.user!.organizationId);
+  if (paddleEnabled()) {
+    if (!s?.paddle_subscription_id || s.status === "canceled") return res.status(409).json({ error: "checkout_required", priceId: paddleCfg().prices[planId] });
+    try {
+      await paddle("PATCH", `/subscriptions/${s.paddle_subscription_id}`, { items: [{ price_id: paddleCfg().prices[planId], quantity: 1 }], proration_billing_mode: "prorated_immediately" });
+      return res.status(202).json({ pending: true }); // subscription.updated webhook updates our record
+    } catch (e) { return paddleError(res, e); }
+  }
+  // Offline mode (no Paddle keys): record the change locally, nobody is charged.
+  if (s?.plan_id === planId && !s.cancel_at_period_end) return res.json(s);
+  await db("subscriptions").where({ organization_id: req.user!.organizationId }).update({
+    plan_id: planId, status: "active", cancel_at_period_end: false, updated_at: new Date(),
+    current_period_end: s?.status === "active" && s.current_period_end ? s.current_period_end : new Date(Date.now() + 30 * 86400_000),
+  });
+  await event(req, "plan_changed", { from_plan: s?.plan_id || null, to_plan: planId, amount_cents: PLANS[planId].priceUsd * 100 });
+  res.json(await sub(req.user!.organizationId));
+});
+
+/** Cancel at the end of the current billing period (access continues until then). */
+billingRouter.post("/cancel", async (req: AuthRequest, res) => {
+  if (!canManage(req)) return res.status(403).json({ error: "only the account owner can cancel" });
+  const s = await sub(req.user!.organizationId);
+  if (paddleEnabled() && s?.paddle_subscription_id) {
+    try { await paddle("POST", `/subscriptions/${s.paddle_subscription_id}/cancel`, { effective_from: "next_billing_period" }); return res.status(202).json({ pending: true }); }
+    catch (e) { return paddleError(res, e); }
+  }
+  await db("subscriptions").where({ organization_id: req.user!.organizationId }).update({ cancel_at_period_end: true, updated_at: new Date() });
+  await event(req, "cancel_scheduled", { from_plan: s?.plan_id });
+  res.json(await sub(req.user!.organizationId));
+});
+
+/** Undo a scheduled cancellation. */
+billingRouter.post("/resume", async (req: AuthRequest, res) => {
+  if (!canManage(req)) return res.status(403).json({ error: "only the account owner can resume" });
+  const s = await sub(req.user!.organizationId);
+  if (paddleEnabled() && s?.paddle_subscription_id) {
+    try { await paddle("PATCH", `/subscriptions/${s.paddle_subscription_id}`, { scheduled_change: null }); return res.status(202).json({ pending: true }); }
+    catch (e) { return paddleError(res, e); }
+  }
+  await db("subscriptions").where({ organization_id: req.user!.organizationId }).update({ cancel_at_period_end: false, updated_at: new Date() });
+  await event(req, "resumed", { to_plan: s?.plan_id });
+  res.json(await sub(req.user!.organizationId));
+});
+
+/** Paddle customer portal: update card, see invoices, change billing details. */
+billingRouter.post("/portal", async (req: AuthRequest, res) => {
+  if (!canManage(req)) return res.status(403).json({ error: "only the account owner can manage billing" });
+  const s = await sub(req.user!.organizationId);
+  if (!paddleEnabled() || !s?.paddle_customer_id) return res.status(400).json({ error: "no_paddle_customer", detail: "Subscribe first — the billing portal is available after checkout." });
+  try {
+    const p = await paddle<any>("POST", `/customers/${s.paddle_customer_id}/portal-sessions`, s.paddle_subscription_id ? { subscription_ids: [s.paddle_subscription_id] } : {});
+    res.json({ url: p?.urls?.general?.overview });
+  } catch (e) { paddleError(res, e); }
+});
+
+/** Signed, short-lived invoice PDF link for one of this org's Paddle transactions. */
+billingRouter.get("/invoices/:txnId", async (req: AuthRequest, res) => {
+  const ev = await db("billing_events").where({ organization_id: req.user!.organizationId, external_id: req.params.txnId, type: "invoice_paid" }).first();
+  if (!ev || !paddleEnabled()) return res.status(404).json({ error: "not_found" });
+  try { const inv = await paddle<any>("GET", `/transactions/${req.params.txnId}/invoice`); res.json({ url: inv?.url }); }
+  catch (e) { paddleError(res, e); }
+});
+
+/** Paddle webhook — mounted in index.ts with express.raw() BEFORE express.json(), because the signature covers the raw body. */
+export async function paddleWebhook(req: Request, res: Response) {
+  const raw = req.body as Buffer;
+  if (!Buffer.isBuffer(raw) || !verifyPaddleSignature(raw, req.header("paddle-signature"), paddleCfg().webhookSecret))
+    return res.status(401).json({ error: "invalid signature" });
+  let evt: any; try { evt = JSON.parse(raw.toString("utf8")); } catch { return res.status(400).json({ error: "invalid json" }); }
+  try { const result = await handlePaddleEvent(evt); console.log(`[paddle] ${evt.event_type} ${evt.event_id}: ${result}`); res.json({ ok: true }); }
+  catch (e: any) { console.error("[paddle] webhook failed", e); res.status(500).json({ error: "processing_failed" }); } // Paddle retries on non-2xx
+}
