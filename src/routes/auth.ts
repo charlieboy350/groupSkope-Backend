@@ -1,5 +1,5 @@
 import { Router } from "express"; import bcrypt from "bcryptjs";
-import { db, newId } from "../lib/db"; import { signToken, requireAuth, isSuperAdmin, isSuperAdminEmail, AuthRequest } from "../middleware/auth";
+import { db, newId } from "../lib/db"; import { getEntitlements } from "../services/access"; import { signToken, requireAuth, isSuperAdmin, isSuperAdminEmail, AuthRequest } from "../middleware/auth";
 export const authRouter = Router();
 /** Public user payload — never includes password_hash. Allowlisted emails are promoted to PLATFORM_ADMIN. */
 const pub = (u: any) => { const sa = isSuperAdmin(u); return { id: u.id, email: u.email, name: u.name, role: sa ? "PLATFORM_ADMIN" : u.role, organizationId: u.organization_id, isSuperAdmin: sa }; };
@@ -14,7 +14,7 @@ export const onboardingState = async (organizationId: string) => {
   return { whatsappConnected, selectedGroups, onboardingCompleted: whatsappConnected && selectedGroups >= 1 };
 };
 /** User payload enriched with onboarding state (fields live both on `user` and at response top level). */
-const pubWithOnboarding = async (u: any) => ({ ...pub(u), ...profile(u), ...(await onboardingState(u.organization_id)) });
+const pubWithOnboarding = async (u: any) => ({ ...pub(u), ...profile(u), ...(await onboardingState(u.organization_id)), entitlements: await getEntitlements(u.organization_id) });
 /** Persist the PLATFORM_ADMIN promotion so the role is visible in the DB / admin user list. */
 const promoteIfAllowlisted = async (u: any) => {
   if (u && u.role !== "PLATFORM_ADMIN" && isSuperAdminEmail(u.email)) { await db("users").where({ id: u.id }).update({ role: "PLATFORM_ADMIN" }); u.role = "PLATFORM_ADMIN"; }

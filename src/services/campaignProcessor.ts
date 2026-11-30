@@ -1,6 +1,7 @@
 import { db, newId } from "../lib/db";
 import { getWhatsAppProvider } from "./whatsapp";
 import { renderTemplate } from "../shared";
+import { getEntitlements } from "./access";
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
 /** A scheduled campaign more than this late (e.g. the API was down) is marked MISSED instead of posting late. */
@@ -15,6 +16,12 @@ const SCHEDULE_GRACE_MS = 10 * 60_000;
  */
 export async function processCampaign(campaignId: string) {
   if (getWhatsAppProvider().name === "disabled") throw new Error("not_connected_yet: campaigns are sent by the server, not local live mode");
+  { const c0 = await db("campaigns").where({ id: campaignId }).first();
+    if (c0 && !(await getEntitlements(c0.organization_id)).canSend) {
+      await db("campaign_deliveries").where({ campaign_id: campaignId, status: "QUEUED" }).update({ status: "FAILED", error: "Free trial ended — choose a plan to send", updated_at: new Date() });
+      await db("campaigns").where({ id: campaignId }).update({ status: "FAILED", updated_at: new Date() });
+      return;
+    } }
   const claimed = await db("campaigns").where({ id: campaignId }).whereNot({ status: "SENDING" })
     .update({ status: "SENDING", updated_at: new Date() });
   if (!claimed) return; // already being sent
@@ -31,7 +38,7 @@ export async function processCampaign(campaignId: string) {
       if (!group?.selected) { await db("campaign_deliveries").where({ id: d.id }).update({ status: "SKIPPED", error: "group not selected", updated_at: new Date() }); continue; }
       await db("campaign_deliveries").where({ id: d.id }).update({ status: "SENDING", updated_at: new Date() });
       const body = renderTemplate(campaign.body, { group: group.name, name: group.name, business: org?.name || "" });
-      const { waMessageId } = await provider.sendToGroup(campaign.organization_id, group.wa_group_id, body);
+      const { waMessageId } = await provider.sendToGroup(campaign.organization_id, group.connection_id, group.wa_group_id, body);
       await db("campaign_deliveries").where({ id: d.id }).update({ status: "SENT", sent_at: new Date(), error: null, updated_at: new Date() });
       await db("messages").insert({ id: newId(), organization_id: campaign.organization_id, group_id: group.id, direction: "OUTBOUND", is_group: true,
         body, sender_name: org?.name || "Business", wa_message_id: waMessageId || null, labels: ["campaign"] });

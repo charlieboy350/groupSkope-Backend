@@ -1,7 +1,8 @@
 import { Request, Response, NextFunction } from "express";
 import jwt from "jsonwebtoken";
 import { db } from "../lib/db";
-import { hasFeature, Feature } from "../shared";
+import { Feature } from "../shared";
+import { getEntitlements, featureBlock, sendBlock } from "../services/access";
 export interface AuthRequest extends Request { user?: { id: string; organizationId: string; email: string; role: string; isSuperAdmin?: boolean } }
 const SECRET = process.env.JWT_SECRET || "change-me-dev-secret";
 export const signToken = (u: { id: string; organizationId: string; email: string; role: string; isSuperAdmin?: boolean }) => jwt.sign(u, SECRET, { expiresIn: "7d" });
@@ -25,8 +26,14 @@ export function requireSuperAdmin(req: AuthRequest, res: Response, next: NextFun
 /** Plan gating: ticketing / integrations / automations / ai_robot are Pro features. */
 export function requireFeature(feature: Feature) {
   return async (req: AuthRequest, res: Response, next: NextFunction) => {
-    const sub = await db("subscriptions").where({ organization_id: req.user!.organizationId }).first();
-    if (!hasFeature(sub?.plan_id, feature)) return res.status(402).json({ error: "upgrade_required", feature, upgradeTo: "pro_40" });
+    const ent = await getEntitlements(req.user!.organizationId);
+    if (!ent.features.includes(feature)) return res.status(402).json(featureBlock(ent, feature));
     next();
   };
+}
+/** Blocks sending (campaigns, replies) once the trial / paid period is over. */
+export async function requireCanSend(req: AuthRequest, res: Response, next: NextFunction) {
+  const ent = await getEntitlements(req.user!.organizationId);
+  if (!ent.canSend) return res.status(402).json(sendBlock(ent));
+  next();
 }

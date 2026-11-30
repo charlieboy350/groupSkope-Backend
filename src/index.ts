@@ -1,5 +1,5 @@
 // express-async-errors: async route errors reach the error middleware (500) instead of hanging the request.
-// loadEnv must be first: it picks .env (local) or .env.production (NODE_ENV=production).
+// loadEnv must be first: it reads backend/.env (one file, same on the Mac and the server).
 import "./lib/loadEnv"; import "express-async-errors"; import express from "express"; import cors from "cors";
 import { authRouter } from "./routes/auth"; import { orgRouter } from "./routes/organizations";
 import { whatsappRouter } from "./routes/whatsapp"; import { groupsRouter } from "./routes/groups";

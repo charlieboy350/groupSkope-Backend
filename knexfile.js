@@ -1,12 +1,8 @@
 // Knex config (JS so the knex CLI runs without a TS loader). Used by migrations/ and seeds/.
 // Same connection rules as src/lib/db.ts — keep them in sync (DB_* vars + DB_SSL_CA for AWS RDS).
 const fs = require("fs");
-// Same rule as src/lib/loadEnv.ts: NODE_ENV=production → .env.production (then .env); locally → .env.
-const mode = process.env.NODE_ENV || "development";
-for (const f of mode === "live" ? [".env.live", ".env.production", ".env"] : [`.env.${mode}`, ".env"]) {
-  const p = require("path").join(__dirname, f);
-  if (fs.existsSync(p)) require("dotenv").config({ path: p, quiet: true });
-}
+// Same as src/lib/loadEnv.ts: one env file, backend/.env (real environment variables win).
+{ const p = require("path").join(__dirname, ".env"); if (fs.existsSync(p)) require("dotenv").config({ path: p, quiet: true }); }
 
 function connection() {
   const caPath = process.env.DB_SSL_CA;

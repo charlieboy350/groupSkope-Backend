@@ -4,12 +4,12 @@
 #
 #  On the server, from the cloned repo (no files to copy, nothing to edit):
 #    cd ~/groupSkope-Backend && git pull && bash deploy/setup-ec2.sh api.yourdomain.com you@yourdomain.com
-#  If there's no .env.production yet, the script creates it (database host, Bedrock, WhatsApp, fresh secrets)
+#  If there's no .env yet, the script creates it (database host, Bedrock, WhatsApp, fresh secrets)
 #  and asks for the database password once (typed hidden). Domain/email are asked for if you leave them out.
-#  (Alternatively scp your Mac's .env.production to ~/ or into the repo folder — the script uses it.)
+#  (Or copy your Mac's backend/.env into the repo folder (or ~/) first — the script uses it as is.)
 #
 #  Safe to re-run: every step checks what's already done.
-#  What it does: packages, Node 22 + PM2, 2 GB swap, data folders, Amazon RDS certificate,
+#  What it does: packages, Node 22 + PM2, 2 GB swap, data folders,
 #  GitHub deploy key, clone + build, database migrations, PM2 (auto-start on reboot),
 #  Nginx reverse proxy, and HTTPS (Let's Encrypt) once your domain points at the server.
 # ─────────────────────────────────────────────────────────────────────────────
@@ -22,11 +22,10 @@ REPO_PAGE="https://github.com/charlieboy350/groupSkope-Backend/settings/keys/new
 # Run from inside a clone → use that clone; otherwise clone into ~/groupskope-backend.
 SCRIPT_REPO="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)"
 if [ -d "$SCRIPT_REPO/.git" ]; then APP_DIR="$SCRIPT_REPO"; else APP_DIR="$HOME/groupskope-backend"; fi
-ENV_UPLOADED="$HOME/.env.production"
+ENV_UPLOADED="$HOME/.env"
 # Production database (AWS RDS, ap-southeast-2) — the password is asked for, never stored in the repo.
 RDS_HOST_DEFAULT="groupskope.cx6kokwcogfl.ap-southeast-2.rds.amazonaws.com"
 DATA_DIR="/var/lib/groupskope"
-RDS_CA="/etc/ssl/certs/rds-global-bundle.pem"
 DEPLOY_KEY="$HOME/.ssh/groupskope_deploy"
 
 step() { printf '\n\033[1;32m==> %s\033[0m\n' "$*"; }
@@ -55,35 +54,34 @@ open(path, "w").write("\n".join(lines) + "\n")
 PY
 }
 
-# Find or create .env.production: in the clone if we're in one, else in ~/ (moved into the clone after cloning).
+# Find or create .env: in the clone if we're in one, else in ~/ (moved into the clone after cloning).
 if [ -d "$APP_DIR/.git" ]; then
-  ENV_FILE="$APP_DIR/.env.production"
+  ENV_FILE="$APP_DIR/.env"
   if [ -f "$ENV_UPLOADED" ] && [ ! -f "$ENV_FILE" ]; then mv -f "$ENV_UPLOADED" "$ENV_FILE"; fi
 else
   ENV_FILE="$ENV_UPLOADED"
 fi
 if [ ! -f "$ENV_FILE" ]; then
-  step "Creating .env.production"
+  step "Creating .env"
   cat > "$ENV_FILE" <<ENV
 # GroupSkope API — production. Created by deploy/setup-ec2.sh on $(date -u +%Y-%m-%d). Not in git.
-NODE_ENV=production
 PORT=4000
 JWT_SECRET=$(openssl rand -hex 32)
 # Your frontend URL(s), comma-separated, e.g. https://groupskope.vercel.app,https://app.groupskope.com
 CORS_ORIGIN=
-DATABASE_URL=
 DB_HOST=$RDS_HOST_DEFAULT
 DB_PORT=5432
 DB_USER=postgres
 DB_PASSWORD=''
 DB_NAME=postgres
-DB_SSL_CA=$RDS_CA
 SUPERADMIN_EMAILS=$EMAIL
 WHATSAPP_PROVIDER=baileys
 WA_AUTH_DIR=$DATA_DIR/wa-auth
 WA_MEDIA_DIR=$DATA_DIR/wa-media
 LLM_PROVIDER=bedrock
 AWS_REGION=ap-southeast-2
+# Bedrock API key (empty = use the EC2 instance role)
+AWS_BEARER_TOKEN_BEDROCK=
 LLM_MODEL=
 LLM_PRICE_INPUT_PER_MTOK=4
 LLM_PRICE_OUTPUT_PER_MTOK=20
@@ -140,12 +138,11 @@ if ! swapon --show | grep -q '/swapfile'; then
 fi
 free -h | sed -n '1,3p'
 
-# ── data + certificate ───────────────────────────────────────────────────────
-step "WhatsApp data folders ($DATA_DIR) + Amazon RDS certificate"
+# ── data folders ────────────────────────────────────────────────────────────
+step "WhatsApp data folders ($DATA_DIR)"
 sudo mkdir -p "$DATA_DIR/wa-auth" "$DATA_DIR/wa-media"
 sudo chown -R "$USER:$USER" "$DATA_DIR"
 chmod 700 "$DATA_DIR/wa-auth"
-sudo curl -fsSL https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem -o "$RDS_CA"
 
 # ── GitHub access ────────────────────────────────────────────────────────────
 step "GitHub access (read-only deploy key)"
@@ -179,8 +176,8 @@ if [ -d "$APP_DIR/.git" ]; then
 else
   git clone "$REPO_SSH" "$APP_DIR"
 fi
-if [ -f "$ENV_UPLOADED" ]; then mv -f "$ENV_UPLOADED" "$APP_DIR/.env.production"; fi
-chmod 600 "$APP_DIR/.env.production"
+if [ -f "$ENV_UPLOADED" ]; then mv -f "$ENV_UPLOADED" "$APP_DIR/.env"; fi
+chmod 600 "$APP_DIR/.env"
 cd "$APP_DIR"
 
 step "Install + build"
@@ -189,7 +186,7 @@ npm run build
 
 step "Database migrations (AWS RDS)"
 if ! npm run db:migrate:prod; then
-  die "Couldn't set up the database. Check: (1) RDS → your database → 'Set up EC2 connection' with this instance, (2) DB_PASSWORD / DB_HOST in .env.production, (3) RDS and EC2 are in the same region/VPC."
+  die "Couldn't set up the database. Check: (1) RDS → your database → 'Set up EC2 connection' with this instance, (2) DB_PASSWORD / DB_HOST in .env, (3) RDS and EC2 are in the same region/VPC."
 fi
 
 # ── run ──────────────────────────────────────────────────────────────────────

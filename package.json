@@ -7,20 +7,18 @@
     "node": ">=20"
   },
   "scripts": {
-    "dev": "tsx watch src/index.ts",
+    "dev": "DISABLE_BACKGROUND_JOBS=1 WHATSAPP_PROVIDER=disabled WA_AUTH_DIR=./.wa-auth WA_MEDIA_DIR=./.wa-media tsx watch src/index.ts",
     "build": "tsc -p tsconfig.json",
     "start": "node dist/src/index.js",
     "start:pm2": "pm2 start ecosystem.config.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "db:up": "docker compose up -d",
     "db:migrate": "knex migrate:latest",
     "db:rollback": "knex migrate:rollback",
     "db:seed": "knex seed:run",
     "knex": "knex",
-    "db:migrate:prod": "NODE_ENV=production knex migrate:latest --env production",
+    "db:migrate:prod": "knex migrate:latest",
     "start:prod": "NODE_ENV=production node dist/src/index.js",
-    "dev:live": "NODE_ENV=live tsx watch src/index.ts",
-    "db:tunnel": "bash deploy/tunnel.sh"
+    "db:up": "docker compose up -d"
   },
   "dependencies": {
     "@anthropic-ai/bedrock-sdk": "^1.1.3",

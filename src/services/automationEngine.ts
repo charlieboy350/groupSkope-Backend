@@ -1,5 +1,6 @@
 import { db, newId } from "../lib/db";
-import { hasFeature, renderTemplate } from "../shared";
+import { renderTemplate } from "../shared";
+import { getEntitlements } from "./access";
 import { getAiAgent, aiLive } from "./ai/AiAgent";
 import { canSpend, chargeAi } from "./wallet";
 import { getWhatsAppProvider } from "./whatsapp";
@@ -31,7 +32,7 @@ async function addLabels(msgId: string, add: string[]) {
 
 /** Send a reply into the message's WhatsApp group and record it as OUTBOUND from the company. */
 async function replyInGroup(orgId: string, group: any, businessName: string, text: string, labels: string[]) {
-  const { waMessageId } = await getWhatsAppProvider().sendToGroup(orgId, group.wa_group_id, text);
+  const { waMessageId } = await getWhatsAppProvider().sendToGroup(orgId, group.connection_id, group.wa_group_id, text);
   await db("messages").insert({ id: newId(), organization_id: orgId, group_id: group.id, direction: "OUTBOUND", is_group: true,
     body: text, sender_name: businessName, wa_message_id: waMessageId || null, labels });
 }
@@ -55,7 +56,9 @@ export async function evaluateMessage(organizationId: string, messageId: string)
     msg.group_id ? db("wa_groups").where({ id: msg.group_id, organization_id: organizationId }).first() : null,
   ]);
   const plan = sub?.plan_id; const businessName = org?.name || "Business";
-  const can = { rules: hasFeature(plan, "automation_rules"), ai: hasFeature(plan, "ai_robot"), tickets: hasFeature(plan, "ticketing"), integrations: hasFeature(plan, "integrations") };
+  const ent = await getEntitlements(organizationId); // trial: no rules / AI; expired: nothing
+  const has = (f: string) => (ent.features as string[]).includes(f);
+  const can = { rules: has("automation_rules"), ai: has("ai_robot"), tickets: has("ticketing"), integrations: has("integrations") };
   const canSend = !!group?.selected; // only ever talk in groups the workspace manages
   const taken: string[] = []; let replied = false; let ticketId: string | null = null;
 

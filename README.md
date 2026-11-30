@@ -126,20 +126,18 @@ rest of the app keeps working — so you are never billed for AI you haven't bee
 - The app signs in with the **master password** (Secrets Manager → your DB secret → *Retrieve secret value* if RDS manages
   it). The `generate-db-auth-token` snippet in the RDS console is IAM auth for manual `psql`; its tokens expire after
   15 minutes, so the API doesn't use it.
-- On the server, download Amazon's CA bundle once and point `DB_SSL_CA` at it:
-  `sudo curl -fsSL https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem -o /etc/ssl/certs/rds-global-bundle.pem`
 - Create the app database once: `psql "host=<endpoint> user=postgres sslmode=require" -c "CREATE DATABASE groupskope;"`,
   then `npm run db:migrate`.
 - Cost check: Aurora's smallest always-on setup is roughly $45–60/month before storage; plain **RDS for PostgreSQL**
   `db.t4g.micro`, single-AZ, is far cheaper for an early-stage app.
 
 ## Deploy to EC2 (scripted)
-Env files (all gitignored): `.env` = your Mac with local Docker Postgres, `.env.production` = the server,
-`.env.live` = your Mac on the **live** database. The app picks the file from `NODE_ENV` — nothing is edited on the server.
+One env file: **`backend/.env`** (gitignored) — the same file on your Mac and on the server.
+PM2 sets `NODE_ENV=production` on the server; `npm run dev` on your Mac switches WhatsApp and background jobs off.
 
-**First time** — fill `DB_PASSWORD` in `.env.production`, then from the backend folder on your Mac:
+**First time** — from the backend folder on your Mac:
 ```bash
-scp -i ~/path/key.pem deploy/setup-ec2.sh .env.production ubuntu@<server-ip>:~/
+scp -i ~/path/key.pem deploy/setup-ec2.sh .env ubuntu@<server-ip>:~/
 ssh -i ~/path/key.pem ubuntu@<server-ip> 'bash ~/setup-ec2.sh api.yourdomain.com you@yourdomain.com'
 ```
 `deploy/setup-ec2.sh` installs Node 22, PM2, Nginx and Certbot, adds 2 GB swap, creates `/var/lib/groupskope`,
@@ -148,17 +146,15 @@ runs migrations, starts PM2 (auto-start on reboot), configures Nginx and — onc
 server's Elastic IP — HTTPS. It's safe to re-run (e.g. after fixing DNS).
 
 **Every release:** `git push`, then `ssh … 'bash ~/groupskope-backend/deploy/update.sh'` (pull, build, migrate, reload, health check).
-Changed `.env.production`? `scp` it to `~/groupskope-backend/` and run `pm2 restart groupskope-api` on the server.
+Changed `.env`? `scp` it to `~/groupskope-backend/` and run `pm2 restart groupskope-api` on the server.
 
 ## Local development on the live database
 ```bash
-npm run db:tunnel      # terminal 1: localhost:5433 → EC2 → RDS (needs TUNNEL_HOST + TUNNEL_SSH_KEY in .env.live)
-npm run dev:live       # terminal 2: API on :4000 against LIVE data (frontend: npm run dev as usual)
+npm run dev            # API on :4000 against LIVE data (frontend: npm run dev as usual)
 ```
-The database stays private (only reachable through the server), TLS is still verified against the RDS certificate
-(`DB_SSL_SERVERNAME`). Guards in this mode: **WhatsApp is read-only** (`WHATSAPP_PROVIDER=disabled` — no second
-connection to your number, no sends, no fake outbound rows) and **background jobs are off** (`DISABLE_BACKGROUND_JOBS=1` —
-the server alone reconnects WhatsApp and sends scheduled campaigns). AI runs in demo mode locally.
+Uses the same `.env` as the server (direct RDS connection). Guards set by `npm run dev`: **WhatsApp is off**
+(`WHATSAPP_PROVIDER=disabled` — no second connection to your numbers, no sends) and **background jobs are off**
+(`DISABLE_BACKGROUND_JOBS=1` — only the server reconnects WhatsApp and sends scheduled campaigns).
 Everything you do in the UI changes real data — create test workspaces rather than editing customers'.
 
 ### WhatsApp sessions — important for production

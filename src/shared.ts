@@ -27,5 +27,49 @@ export const DEFAULT_THROTTLE_PER_MINUTE = 20; // stay well under WhatsApp limit
 export const CAMPAIGN_VARIABLES = ["{{name}}", "{{group}}", "{{business}}"] as const;
 export interface AuthUser { id: string; organizationId: string; email: string; name: string; role: Role; isSuperAdmin?: boolean }
 export interface WaGroupDTO { id: string; waGroupId: string; name: string; participantCount: number; selected: boolean }
+// ── Free trial & access ─────────────────────────────────────────────────────
+// New workspaces get a TRIAL_DAYS free trial (no card). During the trial: campaigns and the inbox work,
+// at most TRIAL_MAX_GROUPS groups can be selected, and no AI / automation features. When the trial (or a
+// cancelled plan) ends without a paid subscription, the app stays viewable but sending stops until they subscribe.
+export const TRIAL_DAYS = 14;
+export const TRIAL_MAX_GROUPS = 3;
+export const TRIAL_BLOCKED_FEATURES: Feature[] = ["automation_rules", "ai_robot"];
+export const FEATURE_NAMES: Record<Feature, string> = { inbox: "Shared inbox", campaigns: "Campaigns", ticketing: "Tickets",
+  integrations: "Slack / ClickUp / Jira", automation_rules: "Automation rules", ai_robot: "AI robot" };
+
+export type AccessState = "trial" | "active" | "past_due" | "expired";
+export interface Entitlements {
+  state: AccessState; planId: PlanId; features: Feature[];
+  /** null = no limit */ maxGroups: number | null;
+  /** false once the trial / paid period is over: no campaigns, replies or AI until they subscribe */ canSend: boolean;
+  /** AI robot, automations and voice-note transcripts */ canUseAi: boolean;
+  periodEndsAt: string | null; daysLeft: number | null;
+}
+type SubLike = { plan_id?: string | null; status?: string | null; current_period_end?: string | Date | null; cancel_at_period_end?: boolean | null } | null | undefined;
+
+/** What a workspace may do right now, from its subscription row. Single source of truth for API and UI. */
+export function entitlementsFor(sub: SubLike, now: number = Date.now()): Entitlements {
+  const planId: PlanId = sub?.plan_id === "pro_40" ? "pro_40" : "core_29";
+  const end = sub?.current_period_end ? new Date(sub.current_period_end).getTime() : null;
+  const ended = end !== null && end <= now;
+  const status = String(sub?.status || "trialing");
+  let state: AccessState;
+  if (!sub) state = "expired";
+  else if (status === "trialing") state = ended || end === null ? "expired" : "trial";
+  else if (status === "past_due") state = "past_due";                       // Paddle is retrying the card — keep working, show a warning
+  else if (status === "canceled" || status === "paused") state = ended || end === null ? "expired" : "active";
+  else state = sub.cancel_at_period_end && ended ? "expired" : "active";     // active
+  const all = PLANS[planId].features;
+  const features = state === "expired" ? [] : state === "trial" ? all.filter(f => !TRIAL_BLOCKED_FEATURES.includes(f)) : all;
+  return {
+    state, planId, features,
+    maxGroups: state === "trial" || state === "expired" ? TRIAL_MAX_GROUPS : null,
+    canSend: state !== "expired",
+    canUseAi: features.includes("ai_robot"),
+    periodEndsAt: end ? new Date(end).toISOString() : null,
+    daysLeft: end ? Math.max(0, Math.ceil((end - now) / 86_400_000)) : null,
+  };
+}
+
 export const renderTemplate = (tpl: string, vars: Record<string, string>) =>
   tpl.replace(/{{(\w+)}}/g, (_, k) => vars[k] ?? `{{${k}}}`);

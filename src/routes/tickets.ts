@@ -1,5 +1,5 @@
 import { Router } from "express"; import { db, newId } from "../lib/db"; import { requireAuth, AuthRequest, requireFeature } from "../middleware/auth";
-import { autoSyncTicket } from "../services/integrations"; import { hasFeature } from "../shared";
+import { autoSyncTicket } from "../services/integrations"; import { getEntitlements } from "../services/access";
 export const ticketsRouter = Router(); ticketsRouter.use(requireAuth, requireFeature("ticketing")); // Pro tier
 ticketsRouter.get("/", async (req: AuthRequest, res) => {
   const rows = await db("tickets").where({ "tickets.organization_id": req.user!.organizationId }).orderBy("tickets.created_at", "desc")
@@ -14,8 +14,7 @@ ticketsRouter.post("/", async (req: AuthRequest, res) => {
     assignee_id: req.body.assigneeId || null, sla_due_at: new Date(Date.now() + Number(req.body?.slaHours || 24) * 3600_000) };
   await db("tickets").insert(t);
   // New tickets go to every integration with auto-sync on (Slack alert, ClickUp task, Jira issue).
-  const sub = await db("subscriptions").where({ organization_id: req.user!.organizationId }).first();
-  if (hasFeature(sub?.plan_id, "integrations")) autoSyncTicket(req.user!.organizationId, t.id).catch(() => {});
+  if ((await getEntitlements(req.user!.organizationId)).features.includes("integrations")) autoSyncTicket(req.user!.organizationId, t.id).catch(() => {});
   res.status(201).json(t);
 });
 ticketsRouter.patch("/:id", async (req: AuthRequest, res) => {

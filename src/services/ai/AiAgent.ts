@@ -8,8 +8,8 @@ import { z } from "zod";
  * workspace knowledge base, and hands off to a human when unsure / upset customer / outside the KB.
  *
  * Real mode, chosen by LLM_PROVIDER:
- *   bedrock   → Claude on Amazon Bedrock (Mantle client). Auth = AWS credential chain (EC2 instance role in prod),
- *               region from AWS_REGION. Model default anthropic.claude-opus-5-5.
+ *   bedrock   → Claude on Amazon Bedrock (Mantle client). Auth = Bedrock API key in AWS_BEARER_TOKEN_BEDROCK,
+ *               else the AWS credential chain (EC2 instance role); region from AWS_REGION. Model default anthropic.claude-opus-5-5.
  *   anthropic → Claude API with LLM_API_KEY (or ANTHROPIC_API_KEY). Model default claude-opus-5-5.
  * LLM_MODEL overrides the model. Neither configured → MockAiAgent (keyword matching, free, nothing sent anywhere).
  * Every answer returns token usage so the caller can charge the workspace's AI wallet.

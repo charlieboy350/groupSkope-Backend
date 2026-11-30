@@ -3,6 +3,7 @@ import path from "path";
 import { db } from "../lib/db";
 import { getWhatsAppProvider } from "./whatsapp";
 import { canSpend, chargeTranscription } from "./wallet";
+import { getEntitlements } from "./access";
 
 /**
  * Speech-to-text for voice notes, via any OpenAI-compatible /audio/transcriptions endpoint:
@@ -52,6 +53,7 @@ export function transcribeMessage(orgId: string, messageId: string): Promise<voi
     const row = await db("messages").where({ id: messageId, organization_id: orgId }).first();
     if (!row || !["voice", "audio"].includes(row.media_type)) throw new Error("not_audio: this message isn't a voice note");
     if (!transcriptionConfigured()) throw new Error("not_configured: set STT_API_KEY in the backend .env to enable voice-to-text");
+    if (!(await getEntitlements(orgId)).canUseAi) throw new Error("trial_locked: voice-to-text isn't included in the free trial");
     if (!(await canSpend(orgId))) throw new Error("wallet_empty: your AI wallet is empty — top up in Settings → Billing");
     await db("messages").where({ id: messageId }).update({ transcript_status: "pending", transcript_error: null });
     try {

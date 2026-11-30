@@ -29,10 +29,11 @@ const proxyAgent: Agent | undefined = (() => {
 /**
  * Real WhatsApp provider (Baileys = WhatsApp Web linked-device protocol).
  *
- * Per-organization sessions: auth state is persisted with useMultiFileAuthState
- * under WA_AUTH_DIR (default <api cwd>/.wa-auth/<orgId>/, gitignored), sockets are
- * kept in a module-level in-memory map keyed by orgId (getWhatsAppProvider()
- * returns a fresh instance per call, so session state must NOT live on `this`).
+ * One session per WhatsApp NUMBER (a row in whatsapp_connections — a workspace can link several).
+ * Auth state is persisted with useMultiFileAuthState under WA_AUTH_DIR/<orgId>/<connectionId>/ (gitignored);
+ * sockets live in a module-level map keyed by connectionId (getWhatsAppProvider() returns a fresh
+ * instance per call, so session state must NOT live on `this`). Pre-multi-number sessions stored at
+ * WA_AUTH_DIR/<orgId>/ are moved into the new layout on boot (no re-scan).
  *
  * NOTE: unofficial WhatsApp Web automation can violate WhatsApp ToS / risk number
  * bans; mitigate with selected-groups-only, throttled sending and daily limits.
@@ -42,6 +43,7 @@ const proxyAgent: Agent | undefined = (() => {
 type SessionStatus = "connecting" | "qr" | "qr_expired" | "connected" | "closed" | "logged_out";
 interface WASession {
   orgId: string;
+  connectionId: string;
   authDir: string;
   socket: WASocket | null;
   status: SessionStatus;
@@ -132,16 +134,30 @@ const formatPhone = (id?: string | null): string | null => {
   return num ? `+${num}` : null;
 };
 
+/** Move a pre-multi-number session (WA_AUTH_DIR/<org>/*.json) into WA_AUTH_DIR/<org>/<connectionId>/. */
+async function migrateLegacySession(orgId: string, orgDir: string) {
+  const conn = await db("whatsapp_connections").where({ organization_id: orgId }).whereNot({ status: "DISCONNECTED" })
+    .orderByRaw("CASE WHEN status = 'CONNECTED' THEN 0 ELSE 1 END").orderBy("updated_at", "desc").first();
+  if (!conn) return;
+  const target = path.join(orgDir, conn.id);
+  fs.mkdirSync(target, { recursive: true });
+  for (const f of fs.readdirSync(orgDir)) {
+    const from = path.join(orgDir, f);
+    if (fs.statSync(from).isFile()) fs.renameSync(from, path.join(target, f));
+  }
+  console.log(`[wa] moved saved WhatsApp session of org ${orgId.slice(0, 8)} under number ${conn.id.slice(0, 8)} (no re-scan needed)`);
+}
+
 export class BaileysWhatsAppProvider implements WhatsAppProvider {
   name = "baileys";
 
   // ---------- session lifecycle ----------
 
-  private getOrCreateSession(orgId: string): WASession {
-    let s = sessions.get(orgId);
+  private getOrCreateSession(orgId: string, connectionId: string): WASession {
+    let s = sessions.get(connectionId);
     if (!s) {
-      s = { orgId, authDir: path.join(authBaseDir(), orgId), socket: null, status: "closed", qrDataUrl: null, qrIssuedAt: null, phoneNumber: null, launching: false, pendingHistory: [] };
-      sessions.set(orgId, s);
+      s = { orgId, connectionId, authDir: path.join(authBaseDir(), orgId, connectionId), socket: null, status: "closed", qrDataUrl: null, qrIssuedAt: null, phoneNumber: null, launching: false, pendingHistory: [] };
+      sessions.set(connectionId, s);
     }
     return s;
   }
@@ -186,15 +202,16 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
           if (code === DisconnectReason.loggedOut) {
             s.status = "logged_out";
             s.qrDataUrl = null; s.phoneNumber = null;
-            sessions.delete(s.orgId);
+            sessions.delete(s.connectionId);
+            db("whatsapp_connections").where({ id: s.connectionId }).update({ status: "DISCONNECTED", updated_at: new Date() }).catch(() => {});
             fs.promises.rm(s.authDir, { recursive: true, force: true }).catch(() => {});
           } else if (code === DisconnectReason.timedOut && !sock.authState?.creds?.me) {
             // Nobody scanned before WhatsApp ran out of QR refs: stop here instead of looping new QRs forever.
             // The UI shows "QR expired — reload"; POST /connect relaunches the socket.
             s.status = "qr_expired"; s.qrDataUrl = null; s.qrIssuedAt = null;
-          } else if (sessions.get(s.orgId) === s) {
+          } else if (sessions.get(s.connectionId) === s) {
             s.status = "connecting";
-            setTimeout(() => { if (sessions.get(s.orgId) === s && s.status !== "connected") this.launch(s).catch(() => {}); }, 3000);
+            setTimeout(() => { if (sessions.get(s.connectionId) === s && s.status !== "connected") this.launch(s).catch(() => {}); }, 3000);
           }
         }
       });
@@ -203,7 +220,7 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
       // sends, which the /send route records itself.
       sock.ev.on("messages.upsert", async evt => {
         if (evt.type !== "notify") { debug(s.orgId, `skip upsert type=${evt.type} n=${evt.messages.length}`); return; }
-        for (const msg of evt.messages) this.storeMessage(s.orgId, msg, true).catch(e => debug(s.orgId, `store error ${e?.message || e}`));
+        for (const msg of evt.messages) this.storeMessage(s, msg, true).catch(e => debug(s.orgId, `store error ${e?.message || e}`));
       });
 
       // Recent history WhatsApp pushes right after linking — keep the group messages so the inbox isn't empty.
@@ -211,7 +228,7 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
         const groupMsgs = (messages || []).filter(m => m.key?.remoteJid?.endsWith("@g.us"));
         debug(s.orgId, `history batch: ${groupMsgs.length} group messages of ${messages?.length || 0}`);
         for (const msg of groupMsgs) {
-          const r = await this.storeMessage(s.orgId, msg, false).catch(() => "error");
+          const r = await this.storeMessage(s, msg, false).catch(() => "error");
           if (r === "no_group" && s.pendingHistory.length < 5000) s.pendingHistory.push(msg);
         }
       });
@@ -221,8 +238,8 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
   }
 
   /** Ensure a session exists and its socket is launching/live; optionally wait until connected. */
-  private async ensureSession(orgId: string, waitConnectedMs = 0): Promise<WASession> {
-    const s = this.getOrCreateSession(orgId);
+  private async ensureSession(orgId: string, connectionId: string, waitConnectedMs = 0): Promise<WASession> {
+    const s = this.getOrCreateSession(orgId, connectionId);
     if (!s.socket && !s.launching && s.status !== "logged_out") {
       if (s.status === "qr_expired") s.status = "connecting";
       this.launch(s).catch(() => {});
@@ -236,14 +253,15 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
    * Persist one group message (either direction) for an org. Returns why it was or wasn't stored.
    * Only groups already synced into wa_groups are kept; whether a group is *selected* is applied at read time.
    */
-  private async storeMessage(orgId: string, msg: WAMessage, live: boolean): Promise<string> {
+  private async storeMessage(s: WASession, msg: WAMessage, live: boolean): Promise<string> {
+    const orgId = s.orgId;
     const jid = msg.key?.remoteJid;
     if (!jid || !jid.endsWith("@g.us")) return "not_group"; // DMs, status@broadcast, newsletters
     const content: any = normalizeMessageContent(msg.message); // unwraps ephemeral / view-once / edited / doc-with-caption
     if (!content) { debug(orgId, `skip ${jid}: no content (stub=${msg.messageStubType ?? "-"} ${JSON.stringify(msg.messageStubParameters || [])})`); return "no_content"; }
     const body = extractBody(content);
     if (!body) { debug(orgId, `skip ${jid}: unsupported type ${Object.keys(content).join(",")}`); return "no_body"; }
-    const group = await db("wa_groups").where({ organization_id: orgId, wa_group_id: jid }).first();
+    const group = await db("wa_groups").where({ organization_id: orgId, connection_id: s.connectionId, wa_group_id: jid }).first();
     if (!group) { debug(orgId, `skip ${jid}: group not synced`); return "no_group"; }
     const waMessageId = msg.key.id || null;
     if (waMessageId && await db("messages").where({ organization_id: orgId, wa_message_id: waMessageId }).first()) return "duplicate";
@@ -284,8 +302,10 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
       const row = await db("messages").where({ id: messageId, organization_id: orgId }).first();
       if (!row?.media_type || !row.media_meta) throw new Error("no_media: this message has no downloadable media");
       if (row.media_path && fs.existsSync(row.media_path)) return { path: row.media_path, mime: row.media_mime, name: row.media_name };
-      const s = await this.ensureSession(orgId, 8000);
-      if (s.status !== "connected" || !s.socket) throw new Error("not_connected_yet: WhatsApp is not connected — can't fetch media.");
+      const g = row.group_id ? await db("wa_groups").where({ id: row.group_id }).first() : null;
+      if (!g) throw new Error("no_media: message has no group");
+      const s = await this.ensureSession(orgId, g.connection_id, 8000);
+      if (s.status !== "connected" || !s.socket) throw new Error("not_connected_yet: this WhatsApp number is not connected — can't fetch media.");
       const msg = JSON.parse(row.media_meta, BufferJSON.reviver) as WAMessage;
       const sock = s.socket;
       // reuploadRequest asks the phone to re-upload media whose WhatsApp CDN link has expired.
@@ -302,28 +322,39 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
     try { return await p; } finally { inflight.delete(key); }
   }
 
-  /** On API boot: reconnect every org that has saved WhatsApp creds, so messages keep flowing without anyone opening the app. */
+  /** On API boot: reconnect every linked number (WA_AUTH_DIR/<org>/<connection>/creds.json). Sessions saved before
+   *  multi-number support (WA_AUTH_DIR/<org>/creds.json) are moved under the org's connected number first. */
   async restoreAllSessions(): Promise<number> {
-    let dirs: string[] = [];
-    try { dirs = fs.readdirSync(authBaseDir()); } catch { return 0; }
-    const linked = dirs.filter(d => fs.existsSync(path.join(authBaseDir(), d, "creds.json")));
-    for (const orgId of linked) { this.ensureSession(orgId).catch(() => {}); await sleep(500); }
-    return linked.length;
+    let orgs: string[] = [];
+    try { orgs = fs.readdirSync(authBaseDir()); } catch { return 0; }
+    let n = 0;
+    for (const orgId of orgs) {
+      const orgDir = path.join(authBaseDir(), orgId);
+      if (fs.existsSync(path.join(orgDir, "creds.json"))) await migrateLegacySession(orgId, orgDir).catch(e => console.error("[wa] legacy session move failed", e?.message || e));
+      let conns: string[] = []; try { conns = fs.readdirSync(orgDir); } catch { continue; }
+      for (const connectionId of conns) {
+        if (!fs.existsSync(path.join(orgDir, connectionId, "creds.json"))) continue;
+        const row = await db("whatsapp_connections").where({ id: connectionId, organization_id: orgId }).first().catch(() => null);
+        if (!row || row.status === "DISCONNECTED") continue;
+        this.ensureSession(orgId, connectionId).catch(() => {}); n++; await sleep(500);
+      }
+    }
+    return n;
   }
 
   /** Called after groups are synced (confirm-scan): store history messages that arrived before their group existed. */
-  async flushPendingHistory(orgId: string): Promise<number> {
-    const s = sessions.get(orgId); if (!s || !s.pendingHistory.length) return 0;
+  async flushPendingHistory(orgId: string, connectionId: string): Promise<number> {
+    const s = sessions.get(connectionId); if (!s || s.orgId !== orgId || !s.pendingHistory.length) return 0;
     const batch = s.pendingHistory.splice(0); let stored = 0;
-    for (const msg of batch) if ((await this.storeMessage(orgId, msg, false).catch(() => "error")) === "stored") stored++;
+    for (const msg of batch) if ((await this.storeMessage(s, msg, false).catch(() => "error")) === "stored") stored++;
     debug(orgId, `flushed history: ${stored}/${batch.length} stored`);
     return stored;
   }
 
   // ---------- WhatsAppProvider interface ----------
 
-  async createSession(orgId: string): Promise<{ qrPayload: string }> {
-    const s = await this.ensureSession(orgId);
+  async createSession(orgId: string, connectionId: string): Promise<{ qrPayload: string }> {
+    const s = await this.ensureSession(orgId, connectionId);
     const status = () => s.status as SessionStatus; // read via fn: the socket mutates it asynchronously
     if (status() === "connected") return { qrPayload: s.qrDataUrl || "" }; // already linked from saved creds
     // Wait briefly for the first QR (or an immediate 'open' from saved creds).
@@ -336,14 +367,14 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
     return { qrPayload: s.qrDataUrl || "" };
   }
 
-  async confirmScan(orgId: string): Promise<{ phoneNumber: string }> {
-    const s = await this.ensureSession(orgId, 6000); // gives a just-restarted socket a chance to come up from saved creds
+  async confirmScan(orgId: string, connectionId: string): Promise<{ phoneNumber: string }> {
+    const s = await this.ensureSession(orgId, connectionId, 6000); // gives a just-restarted socket a chance to come up from saved creds
     if (s.status === "connected" && s.phoneNumber) return { phoneNumber: s.phoneNumber };
     throw new Error("not_connected_yet: WhatsApp session is not connected yet — scan the QR code in WhatsApp > Linked devices, then confirm.");
   }
 
-  async listGroups(orgId: string): Promise<DiscoveredGroup[]> {
-    const s = await this.ensureSession(orgId, 8000);
+  async listGroups(orgId: string, connectionId: string): Promise<DiscoveredGroup[]> {
+    const s = await this.ensureSession(orgId, connectionId, 8000);
     if (s.status !== "connected" || !s.socket) throw new Error("not_connected_yet: WhatsApp session is not connected — cannot sync groups.");
     const groups = await s.socket.groupFetchAllParticipating();
     return Object.values(groups).map((g: any) => ({
@@ -353,9 +384,9 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
     }));
   }
 
-  async sendToGroup(orgId: string, waGroupId: string, body: string): Promise<{ waMessageId: string }> {
-    const s = await this.ensureSession(orgId, 8000);
-    if (s.status !== "connected" || !s.socket) throw new Error("not_connected_yet: WhatsApp session is not connected — cannot send.");
+  async sendToGroup(orgId: string, connectionId: string, waGroupId: string, body: string): Promise<{ waMessageId: string }> {
+    const s = await this.ensureSession(orgId, connectionId, 8000);
+    if (s.status !== "connected" || !s.socket) throw new Error("not_connected_yet: this WhatsApp number is not connected — cannot send.");
     const sent = await s.socket.sendMessage(waGroupId, { text: body });
     return { waMessageId: sent?.key?.id || "" };
   }
@@ -363,22 +394,23 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
   // ---------- extras used by routes ----------
 
   /** Live session status for GET /api/whatsapp/status (frontend polls this during onboarding). */
-  async getSessionStatus(orgId: string): Promise<{ connected: boolean; phoneNumber: string | null; hasQr: boolean; qr: string | null; qrIssuedAt: number | null; status: string }> {
-    let s = sessions.get(orgId);
+  async getSessionStatus(orgId: string, connectionId: string): Promise<{ connected: boolean; phoneNumber: string | null; hasQr: boolean; qr: string | null; qrIssuedAt: number | null; status: string }> {
+    let s = sessions.get(connectionId);
+    if (s && s.orgId !== orgId) return { connected: false, phoneNumber: null, hasQr: false, qr: null, qrIssuedAt: null, status: "none" };
     if (!s) {
-      // After an API restart no socket is loaded yet: if this org has saved creds, reconnect in the background.
-      if (!fs.existsSync(path.join(authBaseDir(), orgId, "creds.json"))) return { connected: false, phoneNumber: null, hasQr: false, qr: null, qrIssuedAt: null, status: "none" };
-      s = await this.ensureSession(orgId);
+      // After an API restart no socket is loaded yet: if this number has saved creds, reconnect in the background.
+      if (!fs.existsSync(path.join(authBaseDir(), orgId, connectionId, "creds.json"))) return { connected: false, phoneNumber: null, hasQr: false, qr: null, qrIssuedAt: null, status: "none" };
+      s = await this.ensureSession(orgId, connectionId);
     }
     return { connected: s.status === "connected", phoneNumber: s.phoneNumber, hasQr: !!s.qrDataUrl, qr: s.qrDataUrl, qrIssuedAt: s.qrIssuedAt, status: s.status };
   }
 
   /** "Link with phone number instead": WhatsApp shows an 8-char code the user types on the phone
    *  (WhatsApp > Linked devices > Link a device > Link with phone number instead). */
-  async requestPairingCode(orgId: string, phoneNumber: string): Promise<{ code: string }> {
+  async requestPairingCode(orgId: string, connectionId: string, phoneNumber: string): Promise<{ code: string }> {
     const digits = String(phoneNumber || "").replace(/\D/g, "");
     if (digits.length < 8) throw new Error("invalid_phone: enter the full number with country code, e.g. 923001234567");
-    const s = await this.ensureSession(orgId);
+    const s = await this.ensureSession(orgId, connectionId);
     if (s.status === "connected") throw new Error("already_connected: this number is already linked");
     // The socket must be up and waiting for a link (QR stage) before a pairing code can be requested.
     const deadline = Date.now() + 15000;
@@ -388,11 +420,18 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
     return { code: raw.length === 8 ? `${raw.slice(0, 4)}-${raw.slice(4)}` : raw };
   }
 
-  /** Log out and wipe the persisted auth state for an org. */
-  async disconnect(orgId: string): Promise<void> {
-    const s = sessions.get(orgId);
-    sessions.delete(orgId);
+  /** Log one number out of WhatsApp and wipe its saved auth state. */
+  async disconnect(orgId: string, connectionId: string): Promise<void> {
+    const s = sessions.get(connectionId);
+    if (s && s.orgId !== orgId) return;
+    sessions.delete(connectionId);
     if (s?.socket) { try { await s.socket.logout(); } catch { /* already closed */ } try { s.socket.end(undefined); } catch { /* noop */ } }
-    if (s) await fs.promises.rm(s.authDir, { recursive: true, force: true }).catch(() => {});
+    await fs.promises.rm(path.join(authBaseDir(), orgId, connectionId), { recursive: true, force: true }).catch(() => {});
+  }
+
+  /** Stop a number's socket without logging out (used when an unlinked "add number" attempt is abandoned). */
+  async stop(connectionId: string): Promise<void> {
+    const s = sessions.get(connectionId); sessions.delete(connectionId);
+    if (s?.socket) { try { s.socket.end(undefined); } catch { /* noop */ } }
   }
 }

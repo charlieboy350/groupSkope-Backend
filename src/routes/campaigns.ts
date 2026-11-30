@@ -1,4 +1,4 @@
-import { Router } from "express"; import { db, newId } from "../lib/db"; import { requireAuth, AuthRequest } from "../middleware/auth";
+import { Router } from "express"; import { db, newId } from "../lib/db"; import { requireAuth, AuthRequest, requireCanSend } from "../middleware/auth";
 import { processCampaign, sendNow } from "../services/campaignProcessor";
 export const campaignsRouter = Router(); campaignsRouter.use(requireAuth);
 campaignsRouter.get("/", async (req: AuthRequest, res) => {
@@ -7,7 +7,7 @@ campaignsRouter.get("/", async (req: AuthRequest, res) => {
     .leftJoin("wa_groups", "campaign_deliveries.group_id", "wa_groups.id").select("campaign_deliveries.*", "wa_groups.name as group_name");
   res.json(rows);
 });
-campaignsRouter.post("/", async (req: AuthRequest, res) => {
+campaignsRouter.post("/", requireCanSend, async (req: AuthRequest, res) => {
   const { title, body, groupIds, scheduledAt, throttlePerMinute } = req.body ?? {};
   if (!title || !body || !Array.isArray(groupIds) || !groupIds.length) return res.status(400).json({ error: "title, body, groupIds[] required" });
   const when = scheduledAt ? new Date(scheduledAt) : null;
@@ -20,7 +20,7 @@ campaignsRouter.post("/", async (req: AuthRequest, res) => {
   if (!scheduledAt && process.env.WHATSAPP_PROVIDER !== "disabled") processCampaign(c.id).catch(() => {}); // send-now: in-process queue (server only)
   res.status(201).json(c);
 });
-campaignsRouter.post("/:id/send", async (req: AuthRequest, res) => {
+campaignsRouter.post("/:id/send", requireCanSend, async (req: AuthRequest, res) => {
   const c = await db("campaigns").where({ id: req.params.id, organization_id: req.user!.organizationId }).first();
   if (!c) return res.status(404).json({ error: "not_found" });
   if (process.env.WHATSAPP_PROVIDER === "disabled") return res.status(409).json({ error: "not_connected_yet", detail: "Campaigns are sent by the server — not from local live mode." });

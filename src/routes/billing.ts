@@ -5,6 +5,7 @@ import { requireAuth, AuthRequest } from "../middleware/auth";
 import { paddle, paddleCfg, paddleEnabled, verifyPaddleSignature, handlePaddleEvent, topupPacks } from "../services/paddle";
 import { balanceMicros, canSpend, topupCreditMicros, usd, walletCfg, post as walletPost, MICROS } from "../services/wallet";
 import { aiLive, aiProviderLabel } from "../services/ai/AiAgent";
+import { getEntitlements } from "../services/access";
 
 export const billingRouter = Router();
 billingRouter.get("/plans", (_req, res) => res.json(PLAN_LIST));
@@ -14,7 +15,8 @@ const canManage = (req: AuthRequest) => ["OWNER", "PLATFORM_ADMIN"].includes(req
 const sub = (orgId: string) => db("subscriptions").where({ organization_id: orgId }).first();
 const event = (req: AuthRequest, type: string, extra: Record<string, unknown> = {}) =>
   db("billing_events").insert({ id: newId(), organization_id: req.user!.organizationId, user_id: req.user!.id, type, ...extra });
-const paddleError = (res: Response, e: any) => res.status(502).json({ error: "paddle_error", detail: String(e?.message || e) });
+// error carries Paddle's own message (the frontend shows `error`), e.g. "Paddle: paddle_400: …".
+const paddleError = (res: Response, e: any) => res.status(502).json({ error: "Paddle: " + String(e?.message || e).replace(/^paddle_\d+:\s*/, ""), code: "paddle_error" });
 
 billingRouter.get("/subscription", async (req: AuthRequest, res) => { const s = await sub(req.user!.organizationId); res.json(s && { ...s, planId: s.plan_id }); });
 
@@ -33,7 +35,7 @@ billingRouter.get("/overview", async (req: AuthRequest, res) => {
   ]);
   const cfg = paddleCfg(); const enabled = paddleEnabled();
   res.json({
-    organizationId: o,
+    organizationId: o, entitlements: await getEntitlements(o),
     subscription: s && { planId: s.plan_id, status: s.status, currentPeriodEnd: s.current_period_end, cancelAtPeriodEnd: !!s.cancel_at_period_end,
       provider: s.billing_provider || null, hasPaddleSubscription: !!s.paddle_subscription_id },
     plan: PLANS[(s?.plan_id || "core_29") as PlanId],
@@ -133,6 +135,79 @@ billingRouter.post("/portal", async (req: AuthRequest, res) => {
     const p = await paddle<any>("POST", `/customers/${s.paddle_customer_id}/portal-sessions`, s.paddle_subscription_id ? { subscription_ids: [s.paddle_subscription_id] } : {});
     res.json({ url: p?.urls?.general?.overview });
   } catch (e) { paddleError(res, e); }
+});
+
+// ── Custom checkout (our own billing screens; Paddle's inline frame only for the card fields) ──
+// Paddle has no API that accepts card numbers: cards are captured inside Paddle.js' secure frame, saved cards are
+// created only by a checkout ("save card" ticked), and listed / removed through the API below.
+
+/** Short-lived (30 min) token that lets Paddle's checkout show this customer's saved cards. Never stored. */
+async function customerAuthToken(customerId?: string | null): Promise<string | null> {
+  if (!customerId) return null;
+  try { const t = await paddle<any>("POST", `/customers/${customerId}/auth-token`); return t?.customer_auth_token || null; }
+  catch (e) { console.warn("[paddle] customer auth token:", (e as Error).message); return null; } // checkout still works without saved cards
+}
+
+/** Start a checkout: a plan subscription ({ planId }) or an AI-wallet top-up ({ topupPriceId }). */
+billingRouter.post("/checkout", async (req: AuthRequest, res) => {
+  if (!canManage(req)) return res.status(403).json({ error: "only the account owner can pay" });
+  if (!paddleEnabled()) return res.status(400).json({ error: "Online payments aren't set up yet.", code: "paddle_not_configured" });
+  const o = req.user!.organizationId; const s = await sub(o); const cfg = paddleCfg();
+  let priceId = ""; let kind: "subscription" | "wallet_topup";
+  if (req.body?.planId) {
+    const planId = req.body.planId as PlanId;
+    if (!PLANS[planId] || !cfg.prices[planId]) return res.status(400).json({ error: "unknown plan" });
+    // Already subscribed → switch plan in place (prorated), never a second subscription.
+    if (s?.paddle_subscription_id && s.status !== "canceled") return res.status(409).json({ error: "already_subscribed" });
+    priceId = cfg.prices[planId]; kind = "subscription";
+  } else if (req.body?.topupPriceId) {
+    const pack = topupPacks().find(p => p.priceId === req.body.topupPriceId);
+    if (!pack) return res.status(400).json({ error: "unknown top-up" });
+    priceId = pack.priceId; kind = "wallet_topup";
+  } else return res.status(400).json({ error: "planId or topupPriceId required" });
+  const user = await db("users").where({ id: req.user!.id }).first();
+  res.json({
+    kind, priceId, email: user?.email || null,
+    // organization_id travels with the transaction so the webhook knows whose payment it is.
+    customData: { organization_id: o, user_id: req.user!.id, ...(kind === "wallet_topup" ? { kind } : {}) },
+    customerAuthToken: await customerAuthToken(s?.paddle_customer_id),
+    plans: kind === "subscription" ? PLAN_LIST.filter(p => cfg.prices[p.id]).map(p => ({ id: p.id, priceId: cfg.prices[p.id] })) : [],
+  });
+});
+
+/** Replace the card on the active subscription (or pay an overdue renewal): Paddle's payment-method-change transaction. */
+billingRouter.post("/update-card", async (req: AuthRequest, res) => {
+  if (!canManage(req)) return res.status(403).json({ error: "only the account owner can manage billing" });
+  const s = await sub(req.user!.organizationId);
+  if (!paddleEnabled() || !s?.paddle_subscription_id || s.status === "canceled") return res.status(400).json({ error: "Subscribe first — then you can change the card it uses.", code: "no_subscription" });
+  try {
+    const txn = await paddle<any>("GET", `/subscriptions/${s.paddle_subscription_id}/update-payment-method-transaction`);
+    res.json({ transactionId: txn.id, subscriptionStatus: s.status, planId: s.plan_id,
+      amountDue: txn.details?.totals?.grand_total != null ? Number(txn.details.totals.grand_total) / 100 : 0, currency: txn.currency_code || "USD",
+      customerAuthToken: await customerAuthToken(s.paddle_customer_id) });
+  } catch (e) { paddleError(res, e); }
+});
+
+/** Saved cards / PayPal accounts for this workspace's Paddle customer. */
+billingRouter.get("/payment-methods", async (req: AuthRequest, res) => {
+  const s = await sub(req.user!.organizationId);
+  if (!paddleEnabled() || !s?.paddle_customer_id) return res.json({ methods: [] });
+  try {
+    const list = await paddle<any[]>("GET", `/customers/${s.paddle_customer_id}/payment-methods?per_page=50`);
+    res.json({ methods: (list || []).map(m => ({ id: m.id, type: m.type, origin: m.origin, savedAt: m.saved_at,
+      card: m.card ? { brand: m.card.type, last4: m.card.last4, expMonth: m.card.expiry_month, expYear: m.card.expiry_year, holder: m.card.cardholder_name || null } : null,
+      paypal: m.paypal ? { email: m.paypal.email || null } : null })) });
+  } catch (e) { paddleError(res, e); }
+});
+
+billingRouter.delete("/payment-methods/:id", async (req: AuthRequest, res) => {
+  if (!canManage(req)) return res.status(403).json({ error: "only the account owner can remove cards" });
+  if (!/^paymtd_[a-z0-9]+$/i.test(req.params.id)) return res.status(400).json({ error: "invalid payment method id" });
+  const s = await sub(req.user!.organizationId);
+  if (!paddleEnabled() || !s?.paddle_customer_id) return res.status(404).json({ error: "not_found" });
+  // Scoped to this workspace's customer, so another customer's card id can't be removed.
+  try { await paddle("DELETE", `/customers/${s.paddle_customer_id}/payment-methods/${req.params.id}`); res.json({ ok: true }); }
+  catch (e) { paddleError(res, e); }
 });
 
 /** Signed, short-lived invoice PDF link for one of this org's Paddle transactions. */
