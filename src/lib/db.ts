@@ -15,7 +15,10 @@ function connection(): Knex.StaticConnectionConfig | string {
   const caPath = process.env.DB_SSL_CA;
   const sslOn = !!caPath || /^(1|true|require)$/i.test(process.env.DB_SSL || "");
   if (caPath && !fs.existsSync(caPath)) throw new Error(`DB_SSL_CA file not found: ${caPath} — download it with: sudo curl -fsSL https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem -o ${caPath}`);
-  const ssl = sslOn ? { rejectUnauthorized: true, ...(caPath ? { ca: fs.readFileSync(caPath, "utf8") } : {}) } : undefined;
+  // DB_SSL_SERVERNAME: when connecting through an SSH tunnel (host=127.0.0.1), still verify the certificate is the RDS one.
+  const serverName = process.env.DB_SSL_SERVERNAME;
+  const ssl = sslOn ? { rejectUnauthorized: true, ...(caPath ? { ca: fs.readFileSync(caPath, "utf8") } : {}),
+    ...(serverName ? { checkServerIdentity: (_host: string, cert: any) => require("tls").checkServerIdentity(serverName, cert) } : {}) } : undefined;
   if (process.env.DATABASE_URL) {
     if (!ssl) return process.env.DATABASE_URL;
     // node-postgres lets sslmode=… in the URL override the ssl object, so drop it — TLS comes from DB_SSL / DB_SSL_CA.

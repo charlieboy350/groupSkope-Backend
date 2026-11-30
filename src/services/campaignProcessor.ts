@@ -14,6 +14,7 @@ const SCHEDULE_GRACE_MS = 10 * 60_000;
  * - Claims the campaign atomically so a double click / scheduler tick can't send it twice.
  */
 export async function processCampaign(campaignId: string) {
+  if (getWhatsAppProvider().name === "disabled") throw new Error("not_connected_yet: campaigns are sent by the server, not local live mode");
   const claimed = await db("campaigns").where({ id: campaignId }).whereNot({ status: "SENDING" })
     .update({ status: "SENDING", updated_at: new Date() });
   if (!claimed) return; // already being sent

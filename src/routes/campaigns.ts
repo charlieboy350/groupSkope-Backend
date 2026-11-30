@@ -17,11 +17,12 @@ campaignsRouter.post("/", async (req: AuthRequest, res) => {
     scheduled_at: when, status: when ? "SCHEDULED" : "DRAFT", throttle_per_minute: throttlePerMinute || 20 };
   await db.transaction(async trx => { await trx("campaigns").insert(c);
     await trx("campaign_deliveries").insert(groupIds.map((groupId: string) => ({ id: newId(), campaign_id: c.id, group_id: groupId }))); });
-  if (!scheduledAt) processCampaign(c.id).catch(() => {}); // send-now: in-process queue
+  if (!scheduledAt && process.env.WHATSAPP_PROVIDER !== "disabled") processCampaign(c.id).catch(() => {}); // send-now: in-process queue (server only)
   res.status(201).json(c);
 });
 campaignsRouter.post("/:id/send", async (req: AuthRequest, res) => {
   const c = await db("campaigns").where({ id: req.params.id, organization_id: req.user!.organizationId }).first();
   if (!c) return res.status(404).json({ error: "not_found" });
+  if (process.env.WHATSAPP_PROVIDER === "disabled") return res.status(409).json({ error: "not_connected_yet", detail: "Campaigns are sent by the server — not from local live mode." });
   sendNow(c.id).catch(() => {}); res.status(202).json({ queued: true });
 });

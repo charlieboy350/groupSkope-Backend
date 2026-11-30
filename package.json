@@ -18,7 +18,9 @@
     "db:seed": "knex seed:run",
     "knex": "knex",
     "db:migrate:prod": "NODE_ENV=production knex migrate:latest --env production",
-    "start:prod": "NODE_ENV=production node dist/src/index.js"
+    "start:prod": "NODE_ENV=production node dist/src/index.js",
+    "dev:live": "NODE_ENV=live tsx watch src/index.ts",
+    "db:tunnel": "bash deploy/tunnel.sh"
   },
   "dependencies": {
     "@anthropic-ai/bedrock-sdk": "^1.1.3",

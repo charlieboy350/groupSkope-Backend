@@ -133,27 +133,33 @@ rest of the app keeps working — so you are never billed for AI you haven't bee
 - Cost check: Aurora's smallest always-on setup is roughly $45–60/month before storage; plain **RDS for PostgreSQL**
   `db.t4g.micro`, single-AZ, is far cheaper for an early-stage app.
 
-## Deploy to EC2
-Env files (both gitignored): `.env` = your Mac, `.env.production` = the server. The app loads `.env.production`
-whenever `NODE_ENV=production` (PM2's `ecosystem.config.js` sets it), so nothing is edited on the server.
+## Deploy to EC2 (scripted)
+Env files (all gitignored): `.env` = your Mac with local Docker Postgres, `.env.production` = the server,
+`.env.live` = your Mac on the **live** database. The app picks the file from `NODE_ENV` — nothing is edited on the server.
+
+**First time** — fill `DB_PASSWORD` in `.env.production`, then from the backend folder on your Mac:
 ```bash
-# 1. on your Mac: fill DB_PASSWORD (and later CORS_ORIGIN) in .env.production, then copy it up once
-scp -i ~/path/to/key.pem .env.production ubuntu@<server-ip>:~/groupskope-backend/
-
-# 2. on the server (Ubuntu, Node 20+)
-git clone <this repo> groupskope-backend && cd groupskope-backend
-sudo curl -fsSL https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem -o /etc/ssl/certs/rds-global-bundle.pem
-sudo mkdir -p /var/lib/groupskope/wa-auth /var/lib/groupskope/wa-media && sudo chown -R $USER /var/lib/groupskope
-npm ci && npm run build
-npm run db:migrate:prod
-npm i -g pm2 && pm2 start ecosystem.config.js && pm2 save && pm2 startup
+scp -i ~/path/key.pem deploy/setup-ec2.sh .env.production ubuntu@<server-ip>:~/
+ssh -i ~/path/key.pem ubuntu@<server-ip> 'bash ~/setup-ec2.sh api.yourdomain.com you@yourdomain.com'
 ```
-Then put **Nginx + HTTPS (Certbot)** in front of port 4000, e.g. `api.yourdomain.com`.
-The frontend is served over HTTPS by Vercel, so the API **must** be HTTPS too — browsers block
-calls from an HTTPS page to an HTTP API.
+`deploy/setup-ec2.sh` installs Node 22, PM2, Nginx and Certbot, adds 2 GB swap, creates `/var/lib/groupskope`,
+downloads the Amazon RDS certificate, asks you to add a read-only **deploy key** to this GitHub repo, clones + builds,
+runs migrations, starts PM2 (auto-start on reboot), configures Nginx and — once `api.yourdomain.com` points at the
+server's Elastic IP — HTTPS. It's safe to re-run (e.g. after fixing DNS).
 
-Updating: `git pull && npm ci && npm run build && npm run db:migrate:prod && pm2 restart groupskope-api`
-(Changed `.env.production` on your Mac? `scp` it up again, then `pm2 restart groupskope-api`.)
+**Every release:** `git push`, then `ssh … 'bash ~/groupskope-backend/deploy/update.sh'` (pull, build, migrate, reload, health check).
+Changed `.env.production`? `scp` it to `~/groupskope-backend/` and run `pm2 restart groupskope-api` on the server.
+
+## Local development on the live database
+```bash
+npm run db:tunnel      # terminal 1: localhost:5433 → EC2 → RDS (needs TUNNEL_HOST + TUNNEL_SSH_KEY in .env.live)
+npm run dev:live       # terminal 2: API on :4000 against LIVE data (frontend: npm run dev as usual)
+```
+The database stays private (only reachable through the server), TLS is still verified against the RDS certificate
+(`DB_SSL_SERVERNAME`). Guards in this mode: **WhatsApp is read-only** (`WHATSAPP_PROVIDER=disabled` — no second
+connection to your number, no sends, no fake outbound rows) and **background jobs are off** (`DISABLE_BACKGROUND_JOBS=1` —
+the server alone reconnects WhatsApp and sends scheduled campaigns). AI runs in demo mode locally.
+Everything you do in the UI changes real data — create test workspaces rather than editing customers'.
 
 ### WhatsApp sessions — important for production
 - Linked WhatsApp sessions live on disk (`WA_AUTH_DIR`, default `./.wa-auth`). If that folder is lost,

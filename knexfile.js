@@ -2,7 +2,8 @@
 // Same connection rules as src/lib/db.ts — keep them in sync (DB_* vars + DB_SSL_CA for AWS RDS).
 const fs = require("fs");
 // Same rule as src/lib/loadEnv.ts: NODE_ENV=production → .env.production (then .env); locally → .env.
-for (const f of [`.env.${process.env.NODE_ENV || "development"}`, ".env"]) {
+const mode = process.env.NODE_ENV || "development";
+for (const f of mode === "live" ? [".env.live", ".env.production", ".env"] : [`.env.${mode}`, ".env"]) {
   const p = require("path").join(__dirname, f);
   if (fs.existsSync(p)) require("dotenv").config({ path: p, quiet: true });
 }
@@ -11,7 +12,10 @@ function connection() {
   const caPath = process.env.DB_SSL_CA;
   const sslOn = !!caPath || /^(1|true|require)$/i.test(process.env.DB_SSL || "");
   if (caPath && !fs.existsSync(caPath)) throw new Error(`DB_SSL_CA file not found: ${caPath} — download it with: sudo curl -fsSL https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem -o ${caPath}`);
-  const ssl = sslOn ? { rejectUnauthorized: true, ...(caPath ? { ca: fs.readFileSync(caPath, "utf8") } : {}) } : undefined;
+  // DB_SSL_SERVERNAME: when connecting through an SSH tunnel (host=127.0.0.1), still verify the certificate is the RDS one.
+  const serverName = process.env.DB_SSL_SERVERNAME;
+  const ssl = sslOn ? { rejectUnauthorized: true, ...(caPath ? { ca: fs.readFileSync(caPath, "utf8") } : {}),
+    ...(serverName ? { checkServerIdentity: (_host, cert) => require("tls").checkServerIdentity(serverName, cert) } : {}) } : undefined;
   if (process.env.DATABASE_URL) {
     if (!ssl) return process.env.DATABASE_URL;
     const u = new URL(process.env.DATABASE_URL); // sslmode in the URL would override the ssl object in node-postgres

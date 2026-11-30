@@ -9,3 +9,6 @@ logs/
 !.env.example
 .wa-auth/
 .wa-media/
+certs/
+.wa-auth-live/
+.wa-media-live/

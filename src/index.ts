@@ -31,6 +31,8 @@ process.on("uncaughtException", (err: any) => console.error("[uncaughtException]
 const port = Number(process.env.PORT || 4000);
 if (require.main === module) app.listen(port, () => {
   console.log(`API on http://localhost:${port}`);
+  // DISABLE_BACKGROUND_JOBS=1 (local live mode): only the EC2 server reconnects WhatsApp and sends scheduled campaigns.
+  if (process.env.DISABLE_BACKGROUND_JOBS === "1") { console.log("Background jobs disabled (WhatsApp reconnect, campaign scheduler)"); return; }
   startCampaignScheduler();
   const provider: any = getWhatsAppProvider();
   if (typeof provider.restoreAllSessions === "function")
