@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # GroupSkope API — deploy the latest code on the EC2 server.
 #   bash ~/groupskope-backend/deploy/update.sh
-# Pulls main, installs, builds, runs new migrations, reloads PM2 and checks /health.
+# Pulls main, installs, builds, reloads PM2 and checks /health. (No database migrations.)
 # WhatsApp sessions reconnect automatically after the reload (stored in /var/lib/groupskope).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -19,8 +19,7 @@ step "Install + build"
 npm ci --no-audit --no-fund
 npm run build
 
-step "Database migrations"
-npm run db:migrate:prod
+# No migrations here — schema changes are run from your Mac (npm run db:migrate:prod).
 
 step "Reload API"
 pm2 reload groupskope-api --update-env || pm2 startOrReload ecosystem.config.js

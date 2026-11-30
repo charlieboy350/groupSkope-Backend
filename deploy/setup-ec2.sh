@@ -10,7 +10,7 @@
 #
 #  Safe to re-run: every step checks what's already done.
 #  What it does: packages, Node 22 + PM2, 2 GB swap, data folders,
-#  GitHub deploy key, clone + build, database migrations, PM2 (auto-start on reboot),
+#  GitHub deploy key, clone + build, PM2 (auto-start on reboot),
 #  Nginx reverse proxy, and HTTPS (Let's Encrypt) once your domain points at the server.
 # ─────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
@@ -211,10 +211,7 @@ step "Install + build"
 npm ci --no-audit --no-fund
 npm run build
 
-step "Database migrations (AWS RDS)"
-if ! npm run db:migrate:prod; then
-  die "Couldn't set up the database. Check: (1) RDS → your database → 'Set up EC2 connection' with this instance, (2) DB_PASSWORD / DB_HOST in .env, (3) RDS and EC2 are in the same region/VPC."
-fi
+# Database migrations are NOT run here — they are run once from your Mac against the live database.
 
 # ── run ──────────────────────────────────────────────────────────────────────
 step "Start the API with PM2 (auto-starts on reboot)"
