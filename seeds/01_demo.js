@@ -1,5 +1,11 @@
 const bcrypt = require("bcryptjs"); const { randomUUID } = require("crypto");
 exports.seed = async (knex) => {
+  // DANGER: this seed DELETES ALL DATA in every table. It may only ever run against a local database.
+  const mode = process.env.NODE_ENV || "development";
+  const host = process.env.DATABASE_URL ? new URL(process.env.DATABASE_URL).hostname : (process.env.DB_HOST || "localhost");
+  if (mode !== "development" || !["localhost", "127.0.0.1", "::1"].includes(host) || process.env.DB_SSL_SERVERNAME) {
+    throw new Error(`Refusing to run the demo seed: it wipes all data. Only allowed with NODE_ENV=development on a local database (got NODE_ENV=${mode}, host=${host}${process.env.DB_SSL_SERVERNAME ? ", tunnel to RDS" : ""}).`);
+  }
   for (const t of ["campaign_deliveries","campaigns","tickets","messages","automation_rules","integration_configs","wa_groups","whatsapp_connections","contacts","ai_configs","subscriptions","users","organizations"])
     await knex(t).del();
   const org = randomUUID(), owner = randomUUID(), agent = randomUUID(), conn = randomUUID();

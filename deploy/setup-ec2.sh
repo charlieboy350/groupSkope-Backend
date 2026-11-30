@@ -2,10 +2,11 @@
 # ─────────────────────────────────────────────────────────────────────────────
 #  GroupSkope API — one-time setup on a fresh Ubuntu 24.04 EC2 instance.
 #
-#  From your Mac (backend folder), copy this script and your production env up:
-#    scp -i ~/path/key.pem deploy/setup-ec2.sh .env.production ubuntu@<server-ip>:~/
-#  Then on the server:
-#    bash ~/setup-ec2.sh api.yourdomain.com you@yourdomain.com
+#  On the server, from the cloned repo (no files to copy, nothing to edit):
+#    cd ~/groupSkope-Backend && git pull && bash deploy/setup-ec2.sh api.yourdomain.com you@yourdomain.com
+#  If there's no .env.production yet, the script creates it (database host, Bedrock, WhatsApp, fresh secrets)
+#  and asks for the database password once (typed hidden). Domain/email are asked for if you leave them out.
+#  (Alternatively scp your Mac's .env.production to ~/ or into the repo folder — the script uses it.)
 #
 #  Safe to re-run: every step checks what's already done.
 #  What it does: packages, Node 22 + PM2, 2 GB swap, data folders, Amazon RDS certificate,
@@ -18,8 +19,12 @@ DOMAIN="${1:-}"
 EMAIL="${2:-}"
 REPO_SSH="git@github.com:charlieboy350/groupSkope-Backend.git"
 REPO_PAGE="https://github.com/charlieboy350/groupSkope-Backend/settings/keys/new"
-APP_DIR="$HOME/groupskope-backend"
+# Run from inside a clone → use that clone; otherwise clone into ~/groupskope-backend.
+SCRIPT_REPO="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)"
+if [ -d "$SCRIPT_REPO/.git" ]; then APP_DIR="$SCRIPT_REPO"; else APP_DIR="$HOME/groupskope-backend"; fi
 ENV_UPLOADED="$HOME/.env.production"
+# Production database (AWS RDS, ap-southeast-2) — the password is asked for, never stored in the repo.
+RDS_HOST_DEFAULT="groupskope.cx6kokwcogfl.ap-southeast-2.rds.amazonaws.com"
 DATA_DIR="/var/lib/groupskope"
 RDS_CA="/etc/ssl/certs/rds-global-bundle.pem"
 DEPLOY_KEY="$HOME/.ssh/groupskope_deploy"
@@ -29,14 +34,86 @@ warn() { printf '\033[1;33m!  %s\033[0m\n' "$*"; }
 die()  { printf '\n\033[1;31mx  %s\033[0m\n' "$*" >&2; exit 1; }
 
 # ── preflight ────────────────────────────────────────────────────────────────
-[ -n "$DOMAIN" ] && [ -n "$EMAIL" ] || die "Usage: bash setup-ec2.sh api.yourdomain.com you@yourdomain.com"
 [ "$(id -u)" -ne 0 ] || die "Run this as the normal 'ubuntu' user, not root (it uses sudo where needed)."
-if [ ! -f "$ENV_UPLOADED" ] && [ ! -f "$APP_DIR/.env.production" ]; then
-  die "No .env.production found. From your Mac run:  scp -i key.pem .env.production ubuntu@<server-ip>:~/"
+[ -n "$DOMAIN" ] || read -rp "API domain (e.g. api.groupskope.com): " DOMAIN
+[ -n "$EMAIL" ] || read -rp "Email for the HTTPS certificate (Let's Encrypt notices): " EMAIL
+[ -n "$DOMAIN" ] && [ -n "$EMAIL" ] || die "Need both: bash deploy/setup-ec2.sh api.yourdomain.com you@yourdomain.com"
+
+# Writes KEY=VALUE into an env file safely (any characters in the value; single-quoted for dotenv).
+set_env() { # file key value
+  python3 - "$1" "$2" "$3" <<'PY'
+import sys, re
+path, key, val = sys.argv[1], sys.argv[2], sys.argv[3]
+if "'" in val or "\n" in val: sys.exit("value can't contain ' or a newline")
+line = key + "='" + val + "'"
+try: lines = open(path).read().splitlines()
+except FileNotFoundError: lines = []
+for i, l in enumerate(lines):
+    if re.match(r"^" + re.escape(key) + r"=", l): lines[i] = line; break
+else: lines.append(line)
+open(path, "w").write("\n".join(lines) + "\n")
+PY
+}
+
+# Find or create .env.production: in the clone if we're in one, else in ~/ (moved into the clone after cloning).
+if [ -d "$APP_DIR/.git" ]; then
+  ENV_FILE="$APP_DIR/.env.production"
+  if [ -f "$ENV_UPLOADED" ] && [ ! -f "$ENV_FILE" ]; then mv -f "$ENV_UPLOADED" "$ENV_FILE"; fi
+else
+  ENV_FILE="$ENV_UPLOADED"
 fi
-ENV_FILE="$ENV_UPLOADED"; [ -f "$ENV_FILE" ] || ENV_FILE="$APP_DIR/.env.production"
-if grep -Eq "^DB_PASSWORD=(''|\"\"|)$" "$ENV_FILE"; then
-  die "DB_PASSWORD is empty in .env.production — paste your RDS password on your Mac, then scp the file again."
+if [ ! -f "$ENV_FILE" ]; then
+  step "Creating .env.production"
+  cat > "$ENV_FILE" <<ENV
+# GroupSkope API — production. Created by deploy/setup-ec2.sh on $(date -u +%Y-%m-%d). Not in git.
+NODE_ENV=production
+PORT=4000
+JWT_SECRET=$(openssl rand -hex 32)
+# Your frontend URL(s), comma-separated, e.g. https://groupskope.vercel.app,https://app.groupskope.com
+CORS_ORIGIN=
+DATABASE_URL=
+DB_HOST=$RDS_HOST_DEFAULT
+DB_PORT=5432
+DB_USER=postgres
+DB_PASSWORD=''
+DB_NAME=postgres
+DB_SSL_CA=$RDS_CA
+SUPERADMIN_EMAILS=$EMAIL
+WHATSAPP_PROVIDER=baileys
+WA_AUTH_DIR=$DATA_DIR/wa-auth
+WA_MEDIA_DIR=$DATA_DIR/wa-media
+LLM_PROVIDER=bedrock
+AWS_REGION=ap-southeast-2
+LLM_MODEL=
+LLM_PRICE_INPUT_PER_MTOK=4
+LLM_PRICE_OUTPUT_PER_MTOK=20
+LLM_PRICE_CACHE_READ_PER_MTOK=0.2
+LLM_PRICE_CACHE_WRITE_PER_MTOK=5
+INTEGRATIONS_SECRET=$(openssl rand -hex 32)
+AI_MARKUP_PERCENT=1
+PADDLE_FEE_PERCENT=5
+PADDLE_FEE_FIXED_USD=0.50
+WALLET_MIN_BALANCE_USD=0.05
+STT_PRICE_PER_MINUTE_USD=0.006
+PADDLE_ENV=sandbox
+PADDLE_API_KEY=
+PADDLE_CLIENT_TOKEN=
+PADDLE_WEBHOOK_SECRET=
+PADDLE_PRICE_CORE=
+PADDLE_PRICE_PRO=
+PADDLE_TOPUP_PRICES=
+STT_API_KEY=
+STT_BASE_URL=https://api.openai.com/v1
+STT_MODEL=whisper-1
+ENV
+fi
+chmod 600 "$ENV_FILE"
+if grep -Eq "^DB_PASSWORD=(''|\"\"|)$" "$ENV_FILE" || ! grep -q "^DB_PASSWORD=" "$ENV_FILE"; then
+  echo
+  read -rsp "RDS database password (master password for user postgres — hidden, press Enter when done): " DBPW; echo
+  [ -n "$DBPW" ] || die "No password entered."
+  set_env "$ENV_FILE" DB_PASSWORD "$DBPW"; unset DBPW
+  echo "Saved to $ENV_FILE (readable only by you)."
 fi
 
 # ── packages ─────────────────────────────────────────────────────────────────
@@ -97,6 +174,7 @@ echo "GitHub access OK"
 # ── code ─────────────────────────────────────────────────────────────────────
 step "Code"
 if [ -d "$APP_DIR/.git" ]; then
+  git -C "$APP_DIR" remote set-url origin "$REPO_SSH"   # use the deploy key from now on (update.sh pulls without passwords)
   git -C "$APP_DIR" pull --ff-only
 else
   git clone "$REPO_SSH" "$APP_DIR"
