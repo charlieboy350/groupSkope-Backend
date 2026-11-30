@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ─────────────────────────────────────────────────────────────────────────────
-#  GroupSkope API — one-time setup on a fresh Ubuntu 24.04 EC2 instance.
+#  GroupSkope API — one-time setup on a fresh EC2 instance: Ubuntu 24.04 or Amazon Linux 2023.
 #
 #  On the server, from the cloned repo (no files to copy, nothing to edit):
 #    cd ~/groupSkope-Backend && git pull && bash deploy/setup-ec2.sh api.yourdomain.com you@yourdomain.com
@@ -18,6 +18,7 @@ set -euo pipefail
 DOMAIN="${1:-}"
 EMAIL="${2:-}"
 REPO_SSH="git@github.com:charlieboy350/groupSkope-Backend.git"
+REPO_HTTPS="https://github.com/charlieboy350/groupSkope-Backend.git"
 REPO_PAGE="https://github.com/charlieboy350/groupSkope-Backend/settings/keys/new"
 # Run from inside a clone → use that clone; otherwise clone into ~/groupskope-backend.
 SCRIPT_REPO="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)"
@@ -33,7 +34,9 @@ warn() { printf '\033[1;33m!  %s\033[0m\n' "$*"; }
 die()  { printf '\n\033[1;31mx  %s\033[0m\n' "$*" >&2; exit 1; }
 
 # ── preflight ────────────────────────────────────────────────────────────────
-[ "$(id -u)" -ne 0 ] || die "Run this as the normal 'ubuntu' user, not root (it uses sudo where needed)."
+[ "$(id -u)" -ne 0 ] || die "Run this as the normal login user (ubuntu / ec2-user), not root (it uses sudo where needed)."
+# Ubuntu/Debian → apt; Amazon Linux 2023 → dnf.
+if command -v apt-get >/dev/null 2>&1; then OS=debian; elif command -v dnf >/dev/null 2>&1; then OS=amazon; else die "Unsupported OS — use Ubuntu 24.04 or Amazon Linux 2023."; fi
 [ -n "$DOMAIN" ] || read -rp "API domain (e.g. api.groupskope.com): " DOMAIN
 [ -n "$EMAIL" ] || read -rp "Email for the HTTPS certificate (Let's Encrypt notices): " EMAIL
 [ -n "$DOMAIN" ] && [ -n "$EMAIL" ] || die "Need both: bash deploy/setup-ec2.sh api.yourdomain.com you@yourdomain.com"
@@ -116,21 +119,40 @@ fi
 
 # ── packages ─────────────────────────────────────────────────────────────────
 step "System packages"
-sudo apt-get update -y
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y git curl nginx certbot python3-certbot-nginx dnsutils
+if [ "$OS" = debian ]; then
+  sudo apt-get update -y
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y git curl nginx certbot python3-certbot-nginx dnsutils
+else
+  # Amazon Linux 2023 ships curl-minimal (enough); dig comes from bind-utils.
+  sudo dnf install -y git nginx bind-utils python3 tar
+  if ! command -v certbot >/dev/null 2>&1; then
+    # Not in every AL2023 repo — fall back to Certbot's official pip install in its own venv.
+    sudo dnf install -y certbot python3-certbot-nginx 2>/dev/null || {
+      sudo dnf install -y python3-pip augeas-libs
+      sudo python3 -m venv /opt/certbot
+      sudo /opt/certbot/bin/pip install --quiet --upgrade pip certbot certbot-nginx
+      sudo ln -sf /opt/certbot/bin/certbot /usr/bin/certbot
+    }
+  fi
+fi
 
 step "Node.js 22 + PM2"
 NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
 if [ "$NODE_MAJOR" -lt 20 ]; then
-  curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
-  sudo apt-get install -y nodejs
+  if [ "$OS" = debian ]; then
+    curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+    sudo apt-get install -y nodejs
+  else
+    curl -fsSL https://rpm.nodesource.com/setup_22.x | sudo bash -
+    sudo dnf install -y nodejs
+  fi
 fi
 node -v
 command -v pm2 >/dev/null || sudo npm install -g pm2
 
 step "Swap file (2 GB — keeps builds from running out of memory)"
 if ! swapon --show | grep -q '/swapfile'; then
-  sudo fallocate -l 2G /swapfile
+  sudo dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none
   sudo chmod 600 /swapfile
   sudo mkswap /swapfile >/dev/null
   sudo swapon /swapfile
@@ -145,7 +167,11 @@ sudo chown -R "$USER:$USER" "$DATA_DIR"
 chmod 700 "$DATA_DIR/wa-auth"
 
 # ── GitHub access ────────────────────────────────────────────────────────────
-step "GitHub access (read-only deploy key)"
+step "GitHub access"
+if git ls-remote "$REPO_HTTPS" >/dev/null 2>&1; then
+  REPO_URL="$REPO_HTTPS"; echo "Repository is public — no deploy key needed"
+else
+REPO_URL="$REPO_SSH"
 mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
 [ -f "$DEPLOY_KEY" ] || ssh-keygen -q -t ed25519 -N "" -C "groupskope-ec2" -f "$DEPLOY_KEY"
 if ! grep -q "IdentityFile $DEPLOY_KEY" "$HOME/.ssh/config" 2>/dev/null; then
@@ -166,15 +192,16 @@ if ! github_ok; then
   read -rp "Press Enter after you've added the key... " _
   github_ok || die "GitHub still refuses the key. Check you added it to the groupSkope-Backend repo, then re-run this script."
 fi
+fi
 echo "GitHub access OK"
 
 # ── code ─────────────────────────────────────────────────────────────────────
 step "Code"
 if [ -d "$APP_DIR/.git" ]; then
-  git -C "$APP_DIR" remote set-url origin "$REPO_SSH"   # use the deploy key from now on (update.sh pulls without passwords)
+  git -C "$APP_DIR" remote set-url origin "$REPO_URL"   # update.sh pulls without passwords
   git -C "$APP_DIR" pull --ff-only
 else
-  git clone "$REPO_SSH" "$APP_DIR"
+  git clone "$REPO_URL" "$APP_DIR"
 fi
 if [ -f "$ENV_UPLOADED" ]; then mv -f "$ENV_UPLOADED" "$APP_DIR/.env"; fi
 chmod 600 "$APP_DIR/.env"
@@ -202,7 +229,8 @@ echo
 
 # ── nginx + https ────────────────────────────────────────────────────────────
 step "Nginx → API (http://$DOMAIN)"
-sudo tee /etc/nginx/sites-available/groupskope >/dev/null <<NGINX
+if [ -d /etc/nginx/sites-available ]; then NGINX_CONF=/etc/nginx/sites-available/groupskope; else NGINX_CONF=/etc/nginx/conf.d/groupskope.conf; fi
+sudo tee "$NGINX_CONF" >/dev/null <<NGINX
 server {
     listen 80;
     server_name $DOMAIN;
@@ -218,9 +246,12 @@ server {
     }
 }
 NGINX
-sudo ln -sf /etc/nginx/sites-available/groupskope /etc/nginx/sites-enabled/groupskope
-sudo rm -f /etc/nginx/sites-enabled/default
+if [ -d /etc/nginx/sites-enabled ]; then
+  sudo ln -sf "$NGINX_CONF" /etc/nginx/sites-enabled/groupskope
+  sudo rm -f /etc/nginx/sites-enabled/default
+fi
 sudo nginx -t
+sudo systemctl enable --now nginx >/dev/null 2>&1 || true
 sudo systemctl reload nginx
 
 step "HTTPS certificate for $DOMAIN"
