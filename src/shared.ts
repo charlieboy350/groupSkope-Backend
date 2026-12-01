@@ -35,6 +35,8 @@ export interface WaGroupDTO { id: string; waGroupId: string; name: string; parti
 export const TRIAL_DAYS = 14;
 export const TRIAL_MAX_GROUPS = 3;
 export const TRIAL_MAX_CAMPAIGNS = 5;
+/** Plans are billed per user per month; the free trial is for the owner only. */
+export const TRIAL_MAX_USERS = 1;
 export const TRIAL_BLOCKED_FEATURES: Feature[] = ["ticketing", "integrations", "automation_rules", "ai_robot"];
 export const FEATURE_NAMES: Record<Feature, string> = { inbox: "Shared inbox", campaigns: "Campaigns", ticketing: "Tickets",
   integrations: "Slack / ClickUp / Jira", automation_rules: "Automation rules", ai_robot: "AI robot" };
@@ -44,6 +46,7 @@ export interface Entitlements {
   state: AccessState; planId: PlanId; features: Feature[];
   /** null = no limit */ maxGroups: number | null;
   /** null = no limit */ maxCampaigns: number | null;
+  /** null = no limit (each user is a paid seat) */ maxUsers: number | null;
   /** false once the trial / paid period is over: no campaigns, replies or AI until they subscribe */ canSend: boolean;
   /** AI robot, automations and voice-note transcripts */ canUseAi: boolean;
   periodEndsAt: string | null; daysLeft: number | null;
@@ -70,6 +73,7 @@ export function entitlementsFor(sub: SubLike, now: number = Date.now()): Entitle
     state, planId, features,
     maxGroups: state === "trial" || state === "expired" ? TRIAL_MAX_GROUPS : null,
     maxCampaigns: state === "trial" ? TRIAL_MAX_CAMPAIGNS : null,
+    maxUsers: state === "active" || state === "past_due" ? null : TRIAL_MAX_USERS,
     canSend: state !== "expired",
     canUseAi: features.includes("ai_robot"),
     periodEndsAt: end ? new Date(end).toISOString() : null,

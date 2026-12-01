@@ -38,7 +38,7 @@ function layout(title: string, bodyHtml: string, cta?: { label: string; url: str
   return `<!doctype html><html><body style="margin:0;background:#f4f6f5;font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#334155">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f6f5;padding:32px 12px"><tr><td align="center">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:520px;background:#ffffff;border-radius:14px;padding:28px 28px 24px;border:1px solid #e2e8f0">
-<tr><td style="padding-bottom:18px;font-size:20px;font-weight:800;letter-spacing:-0.02em"><span style="color:#0f172a">group</span><span style="color:#00a884">skope</span></td></tr>
+<tr><td style="padding-bottom:18px;font-size:20px;font-weight:800;letter-spacing:-0.02em"><span style="color:#0f172a">group</span><span style="color:#00a884">Skope</span></td></tr>
 <tr><td style="font-size:20px;font-weight:700;color:#0f172a;padding-bottom:10px">${esc(title)}</td></tr>
 <tr><td style="font-size:15px;line-height:1.6">${bodyHtml}</td></tr>
 ${button}
@@ -80,5 +80,16 @@ export function inviteEmail(o: { name: string; company: string; url: string; tri
        <p style="margin:0 0 12px;color:#64748b;font-size:13px">The link works for 7 days.</p>`,
       { label: "Set your password", url: o.url }),
     text: `Welcome to GroupSkope, ${o.name || "there"}!\n\nWe've set up ${o.company} on GroupSkope. ${offer}\n\nSet your password (link valid for 7 days):\n${o.url}\n`,
+  };
+}
+
+export function memberInviteEmail(o: { name: string; company: string; inviter: string; url: string }): Pick<Email, "subject" | "html" | "text"> {
+  return {
+    subject: `${o.inviter} invited you to ${o.company} on groupSkope`,
+    html: layout(`Join ${o.company} on groupSkope`,
+      `<p style="margin:0 0 12px">Hi ${esc(o.name || "there")}, <b>${esc(o.inviter)}</b> added you to <b>${esc(o.company)}</b> — chats, campaigns and tickets for your WhatsApp groups in one place.</p>
+       <p style="margin:0 0 12px;color:#64748b;font-size:13px">The link works for 7 days.</p>`,
+      { label: "Set your password", url: o.url }),
+    text: `Hi ${o.name || "there"},\n\n${o.inviter} added you to ${o.company} on groupSkope. Set your password (link valid for 7 days):\n${o.url}\n`,
   };
 }

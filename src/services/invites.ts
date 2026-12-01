@@ -1,11 +1,26 @@
 import crypto from "crypto";
 import { db, newId } from "../lib/db";
 import { PLANS, PlanId } from "../shared";
-import { sendEmail, inviteEmail, appUrl } from "./mailer";
+import { sendEmail, inviteEmail, memberInviteEmail, appUrl } from "./mailer";
 
 /** One-time links stored as SHA-256 hashes in password_resets (purpose 'invite' | 'reset'). */
 export const tokenHash = (t: string) => crypto.createHash("sha256").update(t).digest("hex");
 const INVITE_TTL = 7 * 86_400_000;
+
+async function newInviteLink(userId: string): Promise<string> {
+  await db("password_resets").where({ user_id: userId, purpose: "invite" }).whereNull("used_at").update({ used_at: new Date() });
+  const token = crypto.randomBytes(32).toString("base64url");
+  await db("password_resets").insert({ id: newId(), user_id: userId, token_hash: tokenHash(token), purpose: "invite", expires_at: new Date(Date.now() + INVITE_TTL) });
+  return `${appUrl()}/accept-invite?token=${token}`;
+}
+
+/** Email a team member (added from Settings → Team) a link to set their password and join. */
+export async function sendMemberInvite(userId: string, inviterName: string): Promise<{ to: string }> {
+  const user = await db("users").where({ id: userId }).first(); if (!user) throw new Error("user not found");
+  const org = await db("organizations").where({ id: user.organization_id }).first();
+  await sendEmail({ to: user.email, ...memberInviteEmail({ name: user.name, company: org?.name || "your team", inviter: inviterName || "Your team", url: await newInviteLink(userId) }) });
+  return { to: user.email };
+}
 
 /** Email the owner of a company an invite link to set their password (old open invites are cancelled). */
 export async function sendOwnerInvite(orgId: string): Promise<{ to: string }> {

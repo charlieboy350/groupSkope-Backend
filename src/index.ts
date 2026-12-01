@@ -6,7 +6,7 @@ import { whatsappRouter } from "./routes/whatsapp"; import { groupsRouter } from
 import { messagesRouter } from "./routes/messages"; import { campaignsRouter } from "./routes/campaigns";
 import { ticketsRouter } from "./routes/tickets"; import { automationsRouter } from "./routes/automations";
 import { integrationsRouter } from "./routes/integrations"; import { billingRouter, paddleWebhook } from "./routes/billing";
-import { adminRouter } from "./routes/admin"; import { getWhatsAppProvider } from "./services/whatsapp"; import { startCampaignScheduler } from "./services/campaignProcessor";
+import { adminRouter } from "./routes/admin"; import { teamRouter } from "./routes/team"; import { getWhatsAppProvider } from "./services/whatsapp"; import { startCampaignScheduler } from "./services/campaignProcessor";
 const app = express();
 // CORS: in production set CORS_ORIGIN to your Vercel URL(s), comma-separated (e.g. https://app.groupskope.com,https://groupskope.vercel.app).
 // Unset = allow any origin (local dev only).
@@ -23,6 +23,7 @@ app.use("/api/messages", messagesRouter); app.use("/api/campaigns", campaignsRou
 app.use("/api/tickets", ticketsRouter); app.use("/api/automations", automationsRouter);
 app.use("/api/integrations", integrationsRouter); app.use("/api/billing", billingRouter);
 app.use("/api/admin", adminRouter);
+app.use("/api/team", teamRouter);
 app.use((err: any, _req: any, res: any, _next: any) => { console.error(err); res.status(500).json({ error: "internal", detail: String(err?.message || err) }); });
 // Express 4 doesn't catch rejected async handlers, and an unhandled rejection would kill the process —
 // taking every linked WhatsApp session down with it. Log and keep serving instead.

@@ -5,6 +5,7 @@ import { requireAuth, AuthRequest } from "../middleware/auth";
 import { paddle, paddleCfg, paddleEnabled, verifyPaddleSignature, handlePaddleEvent, topupPacks, paddleEnvFor, PADDLE_ENVS, PaddleEnv } from "../services/paddle";
 import { balanceMicros, canSpend, topupCreditMicros, usd, walletCfg, post as walletPost, MICROS } from "../services/wallet";
 import { aiLive, aiProviderLabel } from "../services/ai/AiAgent";
+import { seatCount } from "../services/seats";
 import { getEntitlements } from "../services/access";
 
 export const billingRouter = Router();
@@ -40,7 +41,7 @@ billingRouter.get("/overview", async (req: AuthRequest, res) => {
     organizationId: o, entitlements: await getEntitlements(o),
     subscription: s && { planId: s.plan_id, status: s.status, currentPeriodEnd: s.current_period_end, cancelAtPeriodEnd: !!s.cancel_at_period_end,
       provider: s.billing_provider || null, hasPaddleSubscription: !!s.paddle_subscription_id },
-    plan: PLANS[(s?.plan_id || "core_29") as PlanId],
+    plan: PLANS[(s?.plan_id || "core_29") as PlanId], seats: await seatCount(o),
     usage: { selectedGroups, messagesThisMonth, campaignsThisMonth, seats },
     events, canManage: canManage(req),
     // Client token + price ids are public by design (Paddle.js needs them in the browser).
@@ -90,7 +91,7 @@ billingRouter.post("/change-plan", async (req: AuthRequest, res) => {
   if (paddleEnabled(env)) {
     if (!s?.paddle_subscription_id || s.status === "canceled") return res.status(409).json({ error: "checkout_required", priceId: paddleCfg(env).prices[planId] });
     try {
-      await paddle(env, "PATCH", `/subscriptions/${s.paddle_subscription_id}`, { items: [{ price_id: paddleCfg(env).prices[planId], quantity: 1 }], proration_billing_mode: "prorated_immediately" });
+      await paddle(env, "PATCH", `/subscriptions/${s.paddle_subscription_id}`, { items: [{ price_id: paddleCfg(env).prices[planId], quantity: await seatCount(req.user!.organizationId) }], proration_billing_mode: "prorated_immediately" });
       return res.status(202).json({ pending: true }); // subscription.updated webhook updates our record
     } catch (e) { return paddleError(res, e); }
   }
@@ -176,8 +177,9 @@ billingRouter.post("/checkout", async (req: AuthRequest, res) => {
     priceId = pack.priceId; kind = "wallet_topup";
   } else return res.status(400).json({ error: "planId or topupPriceId required" });
   const user = await db("users").where({ id: req.user!.id }).first();
+  const quantity = kind === "subscription" ? await seatCount(o) : 1; // plans are per user per month
   res.json({
-    kind, priceId, email: user?.email || null,
+    kind, priceId, quantity, email: user?.email || null,
     // organization_id travels with the transaction so the webhook knows whose payment it is.
     customData: { organization_id: o, user_id: req.user!.id, ...(kind === "wallet_topup" ? { kind } : {}) },
     customerAuthToken: await customerAuthToken(env, s?.paddle_customer_id),

@@ -265,7 +265,7 @@ adminRouter.get("/dashboard", async (_req, res) => {
     const sub = subBy.get(o.id); const st = orgState(o, sub); const kind = o.paddle_sandbox ? "test" : "live";
     byState[kind][st] = (byState[kind][st] || 0) + 1;
     const m = signups.find(x => x.month === monthKey(new Date(o.created_at))); if (m) m[kind]++;
-    if (kind === "live" && (st === "active" || st === "past_due") && sub) { mrrUsd += PLANS[(sub.plan_id as PlanId)]?.priceUsd || 0; plans[sub.plan_id as PlanId]++; }
+    if (kind === "live" && (st === "active" || st === "past_due") && sub) { mrrUsd += (PLANS[(sub.plan_id as PlanId)]?.priceUsd || 0) * Math.max(1, usersBy.get(o.id) || 1); plans[sub.plan_id as PlanId]++; }
     const ent = entitlementsFor(sub);
     if (st === "trial" && (ent.daysLeft ?? 99) <= 3) trialsEnding.push({ id: o.id, name: o.name, test: !!o.paddle_sandbox, endsAt: ent.periodEndsAt, daysLeft: ent.daysLeft });
     if (st === "past_due") pastDue.push({ id: o.id, name: o.name, test: !!o.paddle_sandbox, planId: sub?.plan_id, since: sub?.updated_at });
