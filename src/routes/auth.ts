@@ -1,4 +1,7 @@
-import { Router } from "express"; import bcrypt from "bcryptjs";
+import { Router } from "express";
+import crypto from "crypto";
+import { isSandboxEmail } from "../services/paddle";
+import { sendEmail, sendSafe, welcomeEmail, resetPasswordEmail, appUrl } from "../services/mailer"; import bcrypt from "bcryptjs";
 import { db, newId } from "../lib/db"; import { getEntitlements } from "../services/access"; import { signToken, requireAuth, isSuperAdmin, isSuperAdminEmail, AuthRequest } from "../middleware/auth";
 export const authRouter = Router();
 /** Public user payload — never includes password_hash. Allowlisted emails are promoted to PLATFORM_ADMIN. */
@@ -26,13 +29,15 @@ authRouter.post("/register", async (req, res) => {
   if (await db("users").where({ email }).first()) return res.status(409).json({ error: "email already registered" });
   const orgId = newId();
   await db.transaction(async trx => {
-    await trx("organizations").insert({ id: orgId, name: orgName || `${name}'s Business` });
+    // Test companies (sign-ups from PADDLE_SANDBOX_EMAIL_DOMAINS) pay through Paddle sandbox.
+    await trx("organizations").insert({ id: orgId, name: orgName || `${name}'s Business`, paddle_sandbox: isSandboxEmail(email) });
     await trx("subscriptions").insert({ id: newId(), organization_id: orgId, plan_id: planId === "pro_40" ? "pro_40" : "core_29",
       current_period_end: new Date(Date.now() + 14 * 86400_000) }); // 14-day trial
     await trx("ai_configs").insert({ id: newId(), organization_id: orgId });
     await trx("users").insert({ id: newId(), organization_id: orgId, name, email, role: isSuperAdminEmail(email) ? "PLATFORM_ADMIN" : "OWNER", password_hash: await bcrypt.hash(password, 10) });
   });
   const user = await db("users").where({ email }).first();
+  sendSafe({ to: user.email, ...welcomeEmail(user.name) }); // fire-and-forget: never blocks sign-up
   const payload = await pubWithOnboarding(user);
   res.status(201).json({ token: signToken(pub(user)), user: payload, onboardingCompleted: payload.onboardingCompleted, whatsappConnected: payload.whatsappConnected, selectedGroups: payload.selectedGroups });
 });
@@ -80,5 +85,38 @@ authRouter.post("/change-password", requireAuth, async (req: AuthRequest, res) =
   if (!user || !(await bcrypt.compare(String(currentPassword || ""), user.password_hash))) return res.status(400).json({ error: "current password is incorrect" });
   if (String(newPassword || "").length < 8) return res.status(400).json({ error: "new password must be at least 8 characters" });
   await db("users").where({ id: user.id }).update({ password_hash: await bcrypt.hash(String(newPassword), 10), updated_at: new Date() });
+  res.json({ ok: true });
+});
+
+// ── Forgot password: emailed one-time link (1 hour) ─────────────────────────
+const tokenHash = (t: string) => crypto.createHash("sha256").update(t).digest("hex");
+
+/** Always answers the same way, so it can't be used to find out which emails have accounts. */
+authRouter.post("/forgot-password", async (req, res) => {
+  const email = String(req.body?.email || "").trim();
+  const done = () => res.json({ ok: true, message: "If that email has an account, a reset link is on its way." });
+  if (!email) return res.status(400).json({ error: "email required" });
+  const user = await db("users").whereRaw("lower(email) = lower(?)", [email]).first();
+  if (!user) return done();
+  // At most 3 links per hour per account.
+  const recent = await db("password_resets").where({ user_id: user.id }).where("created_at", ">", new Date(Date.now() - 3600_000)).count<{ c: string }>("id as c").first();
+  if (Number(recent?.c || 0) >= 3) return done();
+  const token = crypto.randomBytes(32).toString("base64url");
+  await db("password_resets").insert({ id: newId(), user_id: user.id, token_hash: tokenHash(token), expires_at: new Date(Date.now() + 3600_000) });
+  try { await sendEmail({ to: user.email, ...resetPasswordEmail(user.name, `${appUrl()}/reset-password?token=${token}`) }); }
+  catch (e) { console.error("[email] reset link failed:", (e as Error).message); return res.status(502).json({ error: "Couldn't send the email right now — try again in a minute." }); }
+  done();
+});
+
+authRouter.post("/reset-password", async (req, res) => {
+  const token = String(req.body?.token || ""); const password = String(req.body?.password || "");
+  if (password.length < 8) return res.status(400).json({ error: "password must be at least 8 characters" });
+  const row = token ? await db("password_resets").where({ token_hash: tokenHash(token) }).first() : null;
+  if (!row || row.used_at || new Date(row.expires_at).getTime() < Date.now()) return res.status(400).json({ error: "This reset link is invalid or has expired — ask for a new one." });
+  await db.transaction(async trx => {
+    await trx("users").where({ id: row.user_id }).update({ password_hash: await bcrypt.hash(password, 10), updated_at: new Date() });
+    // Burn this link and any other open ones for the account.
+    await trx("password_resets").where({ user_id: row.user_id }).whereNull("used_at").update({ used_at: new Date() });
+  });
   res.json({ ok: true });
 });

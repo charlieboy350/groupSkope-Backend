@@ -1,4 +1,5 @@
 import fs from "fs";
+import { putFile, fileExists } from "../../lib/storage";
 import path from "path";
 import pino from "pino";
 import QRCode from "qrcode";
@@ -58,7 +59,7 @@ interface WASession {
 
 const sessions = new Map<string, WASession>();
 /** De-dupes concurrent downloads of the same media (module-level: a new provider instance is made per request). */
-const inflight = new Map<string, Promise<{ path: string; mime: string; name: string | null }>>();
+const inflight = new Map<string, Promise<{ ref: string; mime: string; name: string | null }>>();
 
 /** WA_DEBUG=1 in apps/api/.env logs why each WhatsApp message was stored or skipped. */
 const debug = (orgId: string, line: string) => { if (process.env.WA_DEBUG) console.log(`[wa ${orgId.slice(0, 8)}] ${line}`); };
@@ -106,7 +107,6 @@ function mediaInfo(c: any): { type: string; mime: string; name?: string; seconds
 
 const EXT: Record<string, string> = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif", "audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/aac": "aac", "video/mp4": "mp4", "video/3gpp": "3gp", "application/pdf": "pdf" };
 const extFor = (mime: string) => EXT[mime.split(";")[0].trim()] || "bin";
-const mediaBaseDir = () => process.env.WA_MEDIA_DIR || path.join(process.cwd(), ".wa-media");
 
 /** WhatsApp rejects links from clients advertising a stale Web version ("Can't link new devices at this time").
  *  The Baileys repo's version file lags behind, so ask web.whatsapp.com for the live version first,
@@ -293,15 +293,15 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
     return "stored";
   }
 
-  /** Local file for a message's media: served from cache, else downloaded + decrypted from WhatsApp and cached. */
-  async getMediaFile(orgId: string, messageId: string): Promise<{ path: string; mime: string; name: string | null }> {
+  /** Stored file for a message's media (S3 or local disk): served from storage, else downloaded + decrypted from WhatsApp and stored. */
+  async getMediaFile(orgId: string, messageId: string): Promise<{ ref: string; mime: string; name: string | null }> {
     const key = `${orgId}:${messageId}`;
     const running = inflight.get(key);
     if (running) return running;
     const p = (async () => {
       const row = await db("messages").where({ id: messageId, organization_id: orgId }).first();
       if (!row?.media_type || !row.media_meta) throw new Error("no_media: this message has no downloadable media");
-      if (row.media_path && fs.existsSync(row.media_path)) return { path: row.media_path, mime: row.media_mime, name: row.media_name };
+      if (fileExists(row.media_path)) return { ref: row.media_path, mime: row.media_mime, name: row.media_name };
       const g = row.group_id ? await db("wa_groups").where({ id: row.group_id }).first() : null;
       if (!g) throw new Error("no_media: message has no group");
       const s = await this.ensureSession(orgId, g.connection_id, 8000);
@@ -310,13 +310,10 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
       const sock = s.socket;
       // reuploadRequest asks the phone to re-upload media whose WhatsApp CDN link has expired.
       const buf = await downloadMediaMessage(msg, "buffer", {}, { logger, reuploadRequest: sock.updateMediaMessage });
-      const dir = path.join(mediaBaseDir(), orgId);
-      await fs.promises.mkdir(dir, { recursive: true });
-      const file = path.join(dir, `${messageId}.${extFor(row.media_mime || "")}`);
-      await fs.promises.writeFile(file, buf);
-      await db("messages").where({ id: messageId }).update({ media_path: file });
-      debug(orgId, `media cached ${row.media_type} ${Math.round(buf.length / 1024)}KB`);
-      return { path: file, mime: row.media_mime, name: row.media_name };
+      const ref = await putFile(`media/${orgId}/${messageId}.${extFor(row.media_mime || "")}`, buf, row.media_mime || "application/octet-stream");
+      await db("messages").where({ id: messageId }).update({ media_path: ref });
+      debug(orgId, `media stored ${row.media_type} ${Math.round(buf.length / 1024)}KB → ${ref.startsWith("s3://") ? "S3" : "disk"}`);
+      return { ref, mime: row.media_mime, name: row.media_name };
     })();
     inflight.set(key, p);
     try { return await p; } finally { inflight.delete(key); }

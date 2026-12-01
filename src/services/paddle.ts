@@ -4,44 +4,58 @@ import { PLANS, PlanId } from "../shared";
 import { post as walletPost, topupCreditMicros, usd } from "./wallet";
 
 /**
- * Paddle Billing (merchant of record) — monthly subscriptions for the Core / Pro plans.
+ * Paddle Billing (merchant of record) — monthly subscriptions for the Core / Pro plans + AI-wallet top-ups.
  *
- * Paddle is the source of truth: checkout happens in the browser (Paddle.js overlay), and Paddle's
- * webhooks tell us when a subscription is created / renewed / changed / cancelled / past due.
- * Everything here is inert until PADDLE_API_KEY is set — billing then runs in offline mode.
+ * Two Paddle environments side by side, chosen PER COMPANY (organizations.paddle_sandbox):
+ *   sandbox    → test companies: owner signed up with a PADDLE_SANDBOX_EMAIL_DOMAINS address (or set by the superadmin)
+ *   production → everyone else
+ * Each environment is inert until its keys are set — that company's billing then runs in offline mode.
  *
- * Env:
- *   PADDLE_ENV=sandbox|production
- *   PADDLE_API_KEY=…                 server API key (Paddle → Developer tools → Authentication)
- *   PADDLE_CLIENT_TOKEN=…            client-side token (safe to expose; used by Paddle.js)
- *   PADDLE_WEBHOOK_SECRET=…          from the notification destination you create in Paddle
- *   PADDLE_PRICE_CORE=pri_…          monthly price for Core ($20)
- *   PADDLE_PRICE_PRO=pri_…           monthly price for Pro ($30)
- *   PADDLE_TOPUP_PRICES=pri_a:10,pri_b:25,pri_c:50   one-time AI-wallet top-up prices and their USD amounts
+ * Env (per environment: PADDLE_SANDBOX_<KEY> and PADDLE_LIVE_<KEY>):
+ *   API_KEY, CLIENT_TOKEN, WEBHOOK_SECRET, PRICE_CORE, PRICE_PRO, TOPUP_PRICES (pri_a:10,pri_b:25)
+ * Older single-set config still works: PADDLE_<KEY> applies to the environment named by PADDLE_ENV (sandbox|production).
+ *   PADDLE_SANDBOX_EMAIL_DOMAINS=nerdstech.io,nerdstech.co   sign-ups from these domains get sandbox billing
  */
-export const paddleCfg = () => ({
-  env: process.env.PADDLE_ENV === "production" ? "production" : "sandbox",
-  apiKey: process.env.PADDLE_API_KEY || "",
-  clientToken: process.env.PADDLE_CLIENT_TOKEN || "",
-  webhookSecret: process.env.PADDLE_WEBHOOK_SECRET || "",
-  prices: { core_29: process.env.PADDLE_PRICE_CORE || "", pro_40: process.env.PADDLE_PRICE_PRO || "" } as Record<PlanId, string>,
+export type PaddleEnv = "sandbox" | "production";
+export const PADDLE_ENVS: PaddleEnv[] = ["sandbox", "production"];
+const legacyEnv = (): PaddleEnv => (process.env.PADDLE_ENV === "production" ? "production" : "sandbox");
+const envVar = (env: PaddleEnv, key: string) =>
+  process.env[`PADDLE_${env === "sandbox" ? "SANDBOX" : "LIVE"}_${key}`] || (legacyEnv() === env ? process.env[`PADDLE_${key}`] || "" : "");
+
+export const paddleCfg = (env: PaddleEnv) => ({
+  env, apiKey: envVar(env, "API_KEY"), clientToken: envVar(env, "CLIENT_TOKEN"), webhookSecret: envVar(env, "WEBHOOK_SECRET"),
+  prices: { core_29: envVar(env, "PRICE_CORE"), pro_40: envVar(env, "PRICE_PRO") } as Record<PlanId, string>,
 });
 /** AI-wallet top-up packs: one-time Paddle prices -> USD amount. */
-export const topupPacks = (): { priceId: string; amountUsd: number }[] =>
-  String(process.env.PADDLE_TOPUP_PRICES || "").split(",").map(x => x.trim()).filter(Boolean)
+export const topupPacks = (env: PaddleEnv): { priceId: string; amountUsd: number }[] =>
+  String(envVar(env, "TOPUP_PRICES")).split(",").map(x => x.trim()).filter(Boolean)
     .map(x => { const [priceId, amt] = x.split(":"); return { priceId: (priceId || "").trim(), amountUsd: Number(amt) }; })
     .filter(p => p.priceId && Number.isFinite(p.amountUsd) && p.amountUsd > 0);
-export const paddleEnabled = () => { const c = paddleCfg(); return !!(c.apiKey && c.clientToken && c.prices.core_29 && c.prices.pro_40); };
-const apiBase = () => (paddleCfg().env === "production" ? "https://api.paddle.com" : "https://sandbox-api.paddle.com");
+export const paddleEnabled = (env: PaddleEnv) => { const c = paddleCfg(env); return !!(c.apiKey && c.clientToken && c.prices.core_29 && c.prices.pro_40); };
+const apiBase = (env: PaddleEnv) => (env === "production" ? "https://api.paddle.com" : "https://sandbox-api.paddle.com");
 
+/** Email domains whose sign-ups are test companies (Paddle sandbox). */
+export const sandboxEmailDomains = () =>
+  String(process.env.PADDLE_SANDBOX_EMAIL_DOMAINS ?? "nerdstech.io,nerdstech.co").split(",").map(d => d.trim().toLowerCase().replace(/^@/, "")).filter(Boolean);
+export const isSandboxEmail = (email?: string | null) => { const d = String(email || "").toLowerCase().split("@")[1]; return !!d && sandboxEmailDomains().includes(d); };
+/** Which Paddle environment a company pays through. */
+export async function paddleEnvFor(orgId: string): Promise<PaddleEnv> {
+  const o = await db("organizations").where({ id: orgId }).first("paddle_sandbox");
+  return o?.paddle_sandbox ? "sandbox" : "production";
+}
+
+/** Plan for a Paddle price id (either environment). */
 export const planForPrice = (priceId?: string | null): PlanId | null => {
-  const p = paddleCfg().prices; return (Object.keys(p) as PlanId[]).find(k => p[k] && p[k] === priceId) || null;
+  if (!priceId) return null;
+  for (const env of PADDLE_ENVS) { const p = paddleCfg(env).prices; const hit = (Object.keys(p) as PlanId[]).find(k => p[k] === priceId); if (hit) return hit; }
+  return null;
 };
+const anyTopupPack = (priceId?: string | null) => PADDLE_ENVS.flatMap(topupPacks).find(p => p.priceId === priceId);
 
 /** Minimal Paddle API client. Throws `paddle_<status>: <detail>` on errors. */
-export async function paddle<T = any>(method: string, path: string, body?: unknown): Promise<T> {
-  const r = await fetch(apiBase() + path, {
-    method, headers: { Authorization: `Bearer ${paddleCfg().apiKey}`, "Content-Type": "application/json" },
+export async function paddle<T = any>(env: PaddleEnv, method: string, path: string, body?: unknown): Promise<T> {
+  const r = await fetch(apiBase(env) + path, {
+    method, headers: { Authorization: `Bearer ${paddleCfg(env).apiKey}`, "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(20_000),
   });
   const j: any = await r.json().catch(() => ({}));
@@ -72,7 +86,7 @@ async function orgFor(data: any): Promise<string | null> {
   return null;
 }
 
-const isTopup = (data: any) => data?.custom_data?.kind === "wallet_topup" || topupPacks().some(p => p.priceId === data?.items?.[0]?.price?.id);
+const isTopup = (data: any) => data?.custom_data?.kind === "wallet_topup" || !!anyTopupPack(data?.items?.[0]?.price?.id);
 
 /** Apply one Paddle webhook event. Idempotent on event_id. Returns what happened (for logs/tests). */
 export async function handlePaddleEvent(evt: any): Promise<string> {
@@ -116,7 +130,7 @@ export async function handlePaddleEvent(evt: any): Promise<string> {
     const earnings = payout.earnings != null && payoutUsd ? Number(payout.earnings) : (t.earnings != null && cur === "USD" ? Number(t.earnings) : null);
     const paidCents = Number(t.grand_total ?? t.total ?? 0);
     const preTaxCents = paidCents - Number(t.tax || 0);
-    const pack = topupPacks().find(p => p.priceId === data.items?.[0]?.price?.id);
+    const pack = anyTopupPack(data.items?.[0]?.price?.id);
     // No USD earnings figure (e.g. paid in another currency) -> estimate from the pack's USD price.
     const basisCents = cur === "USD" ? preTaxCents : Math.round((pack?.amountUsd || 0) * 100);
     const credit = topupCreditMicros(basisCents, earnings);

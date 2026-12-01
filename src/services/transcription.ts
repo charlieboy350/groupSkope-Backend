@@ -1,4 +1,5 @@
 import fs from "fs";
+import { readFile as readStored } from "../lib/storage";
 import path from "path";
 import { db } from "../lib/db";
 import { getWhatsAppProvider } from "./whatsapp";
@@ -23,10 +24,10 @@ const isLocal = (u: string) => /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\
 export const transcriptionConfigured = () => { const c = cfg(); return !!c.apiKey || isLocal(c.baseUrl); };
 export const autoTranscribeEnabled = () => transcriptionConfigured() && cfg().auto;
 
-async function callStt(file: string, mime: string): Promise<string> {
+async function callStt(ref: string, mime: string): Promise<string> {
   const c = cfg();
   const form = new FormData();
-  form.append("file", new Blob([await fs.promises.readFile(file)], { type: mime.split(";")[0] || "audio/ogg" }), path.basename(file));
+  form.append("file", new Blob([new Uint8Array(await readStored(ref))], { type: mime.split(";")[0] || "audio/ogg" }), path.basename(ref));
   form.append("model", c.model);
   form.append("response_format", "json");
   if (c.language) form.append("language", c.language);
@@ -60,7 +61,7 @@ export function transcribeMessage(orgId: string, messageId: string): Promise<voi
       const provider: any = getWhatsAppProvider();
       if (typeof provider.getMediaFile !== "function") throw new Error("media download is not supported by this WhatsApp provider");
       const f = await provider.getMediaFile(orgId, messageId);
-      const text = await callStt(f.path, f.mime || row.media_mime || "audio/ogg");
+      const text = await callStt(f.ref, f.mime || row.media_mime || "audio/ogg");
       await db("messages").where({ id: messageId }).update({ transcript: text || "(no speech detected)", transcript_status: "done", transcript_error: null });
       await chargeTranscription(orgId, Number(row.media_seconds) || 30, messageId);
     } catch (e: any) {

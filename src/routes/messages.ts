@@ -1,3 +1,4 @@
+import { openFile } from "../lib/storage";
 import { Router } from "express"; import { db, newId } from "../lib/db"; import { requireAuth, AuthRequest, requireCanSend } from "../middleware/auth";
 import { evaluateMessage } from "../services/automationEngine"; import { getWhatsAppProvider } from "../services/whatsapp"; import { transcribeMessage, transcriptionConfigured } from "../services/transcription"; import { canSpend } from "../services/wallet"; import { getEntitlements, featureBlock } from "../services/access";
 export const messagesRouter = Router(); messagesRouter.use(requireAuth);
@@ -51,7 +52,9 @@ messagesRouter.get("/:id/media", async (req: AuthRequest, res) => {
     res.setHeader("Content-Type", f.mime || "application/octet-stream");
     res.setHeader("Cache-Control", "private, max-age=86400");
     if (f.name) res.setHeader("Content-Disposition", `inline; filename="${encodeURIComponent(f.name)}"`);
-    res.sendFile(f.path);
+    const stream = await openFile(f.ref);
+    stream.on("error", () => { if (!res.headersSent) res.status(502).end(); else res.destroy(); });
+    stream.pipe(res);
   } catch (e: any) {
     const msg = String(e?.message || e);
     const code = msg.startsWith("no_media") ? 404 : msg.startsWith("not_connected_yet") ? 409 : 502;

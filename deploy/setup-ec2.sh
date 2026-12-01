@@ -80,7 +80,8 @@ DB_NAME=postgres
 SUPERADMIN_EMAILS=$EMAIL
 WHATSAPP_PROVIDER=baileys
 WA_AUTH_DIR=$DATA_DIR/wa-auth
-WA_MEDIA_DIR=$DATA_DIR/wa-media
+S3_BUCKET=groupskope-media
+S3_REGION=ap-southeast-2
 LLM_PROVIDER=bedrock
 AWS_REGION=ap-southeast-2
 # Bedrock API key (empty = use the EC2 instance role)
@@ -161,8 +162,8 @@ fi
 free -h | sed -n '1,3p'
 
 # ── data folders ────────────────────────────────────────────────────────────
-step "WhatsApp data folders ($DATA_DIR)"
-sudo mkdir -p "$DATA_DIR/wa-auth" "$DATA_DIR/wa-media"
+step "WhatsApp session folder ($DATA_DIR/wa-auth)"
+sudo mkdir -p "$DATA_DIR/wa-auth"   # WhatsApp sessions only — media goes to S3
 sudo chown -R "$USER:$USER" "$DATA_DIR"
 chmod 700 "$DATA_DIR/wa-auth"
 
