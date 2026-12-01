@@ -43,7 +43,7 @@ authRouter.post("/register", async (req, res) => {
 });
 authRouter.post("/login", async (req, res) => {
   const user = await db("users").where({ email: req.body?.email || "" }).first();
-  if (!user || !(await bcrypt.compare(req.body?.password || "", user.password_hash))) return res.status(401).json({ error: "invalid credentials" });
+  if (!user || !(await bcrypt.compare(req.body?.password || "", user.password_hash))) return res.status(401).json({ error: "Email or password is incorrect." });
   await promoteIfAllowlisted(user);
   const payload = await pubWithOnboarding(user);
   res.json({ token: signToken(pub(user)), user: payload, onboardingCompleted: payload.onboardingCompleted, whatsappConnected: payload.whatsappConnected, selectedGroups: payload.selectedGroups });
