@@ -1,5 +1,6 @@
 import { Router } from "express"; import { db, newId } from "../lib/db"; import { requireAuth, AuthRequest, requireCanSend } from "../middleware/auth";
 import { processCampaign, sendNow } from "../services/campaignProcessor";
+import { getEntitlements, campaignLimitBlock } from "../services/access";
 export const campaignsRouter = Router(); campaignsRouter.use(requireAuth);
 campaignsRouter.get("/", async (req: AuthRequest, res) => {
   const rows = await db("campaigns").where({ organization_id: req.user!.organizationId }).orderBy("created_at", "desc");
@@ -10,6 +11,12 @@ campaignsRouter.get("/", async (req: AuthRequest, res) => {
 campaignsRouter.post("/", requireCanSend, async (req: AuthRequest, res) => {
   const { title, body, groupIds, scheduledAt, throttlePerMinute } = req.body ?? {};
   if (!title || !body || !Array.isArray(groupIds) || !groupIds.length) return res.status(400).json({ error: "title, body, groupIds[] required" });
+  // Free trial: a few campaigns only.
+  const ent = await getEntitlements(req.user!.organizationId);
+  if (ent.maxCampaigns !== null) {
+    const used = Number((await db("campaigns").where({ organization_id: req.user!.organizationId }).count("* as c").first())?.c || 0);
+    if (used >= ent.maxCampaigns) return res.status(402).json(campaignLimitBlock(ent));
+  }
   const when = scheduledAt ? new Date(scheduledAt) : null;
   if (when && isNaN(+when)) return res.status(400).json({ error: "invalid scheduledAt" });
   if (when && +when < Date.now() - 60_000) return res.status(400).json({ error: "scheduled time is in the past" });

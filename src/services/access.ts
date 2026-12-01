@@ -1,5 +1,5 @@
 import { db } from "../lib/db";
-import { entitlementsFor, Entitlements, Feature, TRIAL_BLOCKED_FEATURES, TRIAL_MAX_GROUPS } from "../shared";
+import { entitlementsFor, Entitlements, Feature, TRIAL_BLOCKED_FEATURES, TRIAL_MAX_GROUPS, TRIAL_MAX_CAMPAIGNS } from "../shared";
 
 /** Current entitlements for a workspace (trial / active / past_due / expired + what's allowed). */
 export async function getEntitlements(orgId: string): Promise<Entitlements> {
@@ -21,3 +21,5 @@ export const sendBlock = (ent: Entitlements) => ({ error: "trial_expired", state
   detail: "Your free trial has ended — choose a plan in Settings → Billing to keep sending." });
 export const groupLimitBlock = (ent: Entitlements) => ({ error: "trial_group_limit", limit: ent.maxGroups ?? TRIAL_MAX_GROUPS, state: ent.state,
   detail: `The free trial includes up to ${ent.maxGroups ?? TRIAL_MAX_GROUPS} groups. Upgrade to manage more.` });
+export const campaignLimitBlock = (ent: Entitlements) => ({ error: "trial_campaign_limit", limit: ent.maxCampaigns ?? TRIAL_MAX_CAMPAIGNS, state: ent.state,
+  detail: `The free trial includes up to ${ent.maxCampaigns ?? TRIAL_MAX_CAMPAIGNS} campaigns. Choose a plan to send more.` });
