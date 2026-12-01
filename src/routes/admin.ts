@@ -1,7 +1,14 @@
 import { Router } from "express";
 import { db } from "../lib/db";
 import { requireAuth, requireSuperAdmin, isSuperAdmin, AuthRequest } from "../middleware/auth";
-import { PLANS } from "../shared";
+import { PLANS, PlanId, entitlementsFor } from "../shared";
+import bcrypt from "bcryptjs";
+import { newId } from "../lib/db";
+import { paddleList, paddleCfg, PaddleEnv } from "../services/paddle";
+import { clearSuspensionCache } from "../middleware/auth";
+import { getWhatsAppProvider } from "../services/whatsapp";
+import { sendOwnerInvite, inviteStatus } from "../services/invites";
+import crypto from "crypto";
 /** Platform superadmin — ONLY for the product owner (SUPERADMIN_EMAILS allowlist / PLATFORM_ADMIN role).
  *  Cross-tenant views: companies with their users and WhatsApp numbers, plan mix, estimated MRR;
  *  plus support actions (wallet credit, Paddle sandbox switch).
@@ -38,8 +45,8 @@ adminRouter.get("/stats", async (_req, res) => {
 
 adminRouter.get("/orgs", async (_req, res) => {
   const [orgs, subs, users, groupCounts, campaignCounts, ticketCounts, conns] = await Promise.all([
-    db("organizations").select("id", "name", "created_at", "paddle_sandbox").orderBy("created_at", "desc"),
-    db("subscriptions").select("organization_id", "plan_id", "status", "current_period_end", "paddle_subscription_id"),
+    db("organizations").select("id", "name", "created_at", "paddle_sandbox", "suspended_at").orderBy("created_at", "desc"),
+    db("subscriptions").select("organization_id", "plan_id", "status", "current_period_end", "paddle_subscription_id", "cancel_at_period_end"),
     db("users").select("organization_id", "name", "email", "role", "created_at").orderBy("created_at", "asc"),
     countByOrg("wa_groups", { selected: true }),
     countByOrg("campaigns"),
@@ -56,11 +63,13 @@ adminRouter.get("/orgs", async (_req, res) => {
   const connByOrg = new Map<string, string>();
   for (const c of conns) if (!connByOrg.has(c.organization_id)) connByOrg.set(c.organization_id, c.status); // newest first
   for (const c of conns) if (c.status === "CONNECTED") connByOrg.set(c.organization_id, "CONNECTED");
-  res.json(orgs.map((o: any) => {
+  const hidden = await adminOrgIds();
+  res.json(orgs.filter((o: any) => !hidden.has(o.id)).map((o: any) => {
     const orgUsers = usersByOrg.get(o.id) || [];
     const owner = orgUsers.find((u: any) => u.role === "OWNER") || orgUsers.find((u: any) => u.role === "PLATFORM_ADMIN") || orgUsers[0];
     return {
       id: o.id, name: o.name, created_at: o.created_at, paddle_sandbox: !!o.paddle_sandbox,
+      suspended: !!o.suspended_at, state: orgState(o, subByOrg.get(o.id)),
       plan_id: planByOrg.get(o.id) || "core_29",
       subscription_status: (subByOrg.get(o.id) as any)?.paddle_subscription_id ? (subByOrg.get(o.id) as any).status : "trial",
       period_end: (subByOrg.get(o.id) as any)?.current_period_end || null,
@@ -112,9 +121,11 @@ adminRouter.get("/orgs/:id", async (req, res) => {
   const { balanceMicros, usd } = await import("../services/wallet");
   res.json({
     id: org.id, name: org.name, website: org.website, phone: org.phone, supportEmail: org.support_email, createdAt: org.created_at, paddleSandbox: !!org.paddle_sandbox,
+    suspended: !!org.suspended_at, suspendedAt: org.suspended_at, suspendedReason: org.suspended_reason, state: orgState(org, sub),
+    trial: (() => { const e = entitlementsFor(sub); return { endsAt: e.periodEndsAt, daysLeft: e.daysLeft }; })(),
     subscription: sub && { planId: sub.plan_id, status: sub.paddle_subscription_id ? sub.status : "trial", currentPeriodEnd: sub.current_period_end,
       cancelAtPeriodEnd: !!sub.cancel_at_period_end, paddleCustomerId: sub.paddle_customer_id, paddleSubscriptionId: sub.paddle_subscription_id },
-    users: users.map((u: any) => ({ ...u, role: isSuperAdmin(u) ? "PLATFORM_ADMIN" : u.role })),
+    users: await Promise.all(users.map(async (u: any) => ({ ...u, role: isSuperAdmin(u) ? "PLATFORM_ADMIN" : u.role, invite: await inviteStatus(u.id) }))),
     numbers: numbers.map((n: any) => ({ ...n, groups: groupsByConn.get(n.id) || { total: 0, selected: 0 } })),
     usage: { messages: counts[0], campaigns: counts[1], tickets: counts[2] },
     walletUsd: usd(await balanceMicros(org.id)),
@@ -140,4 +151,202 @@ adminRouter.get("/numbers", async (_req, res) => {
   ]);
   const g = new Map(groupRows.map((r: any) => [r.connection_id, { total: Number(r.total), selected: Number(r.selected || 0) }]));
   res.json(rows.map((r: any) => ({ ...r, groups: g.get(r.id) || { total: 0, selected: 0 } })));
+});
+
+/** Workspaces that belong to platform admins (e.g. "GroupSkope HQ") — not customers, so left out of lists and stats. */
+async function adminOrgIds(): Promise<Set<string>> {
+  const rows = await db("users").where({ role: "PLATFORM_ADMIN" }).distinct("organization_id");
+  return new Set(rows.map((r: any) => r.organization_id));
+}
+
+// ── Customer state, suspension, trials, test customers ──────────────────────
+/** trial | trial_expired | active | past_due | canceled | suspended — one label per company for the admin views. */
+function orgState(org: any, sub: any): string {
+  if (org?.suspended_at) return "suspended";
+  if (sub?.status === "awaiting_payment") return "awaiting_payment";
+  const ent = entitlementsFor(sub);
+  if (ent.state === "trial") return "trial";
+  if (ent.state === "past_due") return "past_due";
+  if (ent.state === "active") return sub?.paddle_subscription_id ? "active" : "active_offline";
+  return sub?.paddle_subscription_id ? "canceled" : "trial_expired";
+}
+
+adminRouter.post("/orgs/:id/suspend", async (req: AuthRequest, res) => {
+  const reason = String(req.body?.reason || "").trim().slice(0, 300) || null;
+  const n = await db("organizations").where({ id: req.params.id }).update({ suspended_at: new Date(), suspended_reason: reason, updated_at: new Date() });
+  if (!n) return res.status(404).json({ error: "not_found" });
+  clearSuspensionCache(req.params.id);
+  const provider: any = getWhatsAppProvider();
+  const stopped = typeof provider.stopOrg === "function" ? await provider.stopOrg(req.params.id).catch(() => 0) : 0;
+  res.json({ ok: true, whatsappStopped: stopped });
+});
+
+adminRouter.post("/orgs/:id/reactivate", async (req: AuthRequest, res) => {
+  const n = await db("organizations").where({ id: req.params.id }).update({ suspended_at: null, suspended_reason: null, updated_at: new Date() });
+  if (!n) return res.status(404).json({ error: "not_found" });
+  clearSuspensionCache(req.params.id);
+  const provider: any = getWhatsAppProvider();
+  const restored = typeof provider.restoreOrg === "function" ? await provider.restoreOrg(req.params.id).catch(() => 0) : 0;
+  res.json({ ok: true, whatsappReconnecting: restored });
+});
+
+/** Give a company more free trial days (from today, or from the current trial end if that's later). Not for paying customers. */
+adminRouter.post("/orgs/:id/trial", async (req: AuthRequest, res) => {
+  const days = Math.round(Number(req.body?.days));
+  if (!Number.isFinite(days) || days < 1 || days > 90) return res.status(400).json({ error: "days must be between 1 and 90" });
+  const sub = await db("subscriptions").where({ organization_id: req.params.id }).first();
+  if (!sub) return res.status(404).json({ error: "not_found" });
+  if (sub.paddle_subscription_id && sub.status !== "canceled") return res.status(409).json({ error: "This customer already pays through Paddle — a trial extension doesn't apply." });
+  const from = Math.max(Date.now(), sub.current_period_end ? new Date(sub.current_period_end).getTime() : 0);
+  const until = new Date(from + days * 86_400_000);
+  await db("subscriptions").where({ id: sub.id }).update({ status: "trialing", current_period_end: until, cancel_at_period_end: false, updated_at: new Date() });
+  res.json({ ok: true, trialEndsAt: until.toISOString() });
+});
+
+/** Create a customer by hand (a prospect, or a test company on Paddle sandbox) and email the owner an invite.
+ *  trialDays 0 = no trial: after setting their password they go straight to Paddle checkout. */
+adminRouter.post("/orgs", async (req: AuthRequest, res) => {
+  const b = req.body ?? {};
+  const companyName = String(b.companyName || "").trim(); const ownerName = String(b.ownerName || "").trim();
+  const email = String(b.email || "").trim().toLowerCase(); const password = String(b.password || "");
+  const planId: PlanId = b.planId === "pro_40" ? "pro_40" : "core_29";
+  const trialDays = Math.round(Number(b.trialDays ?? 14)); const sandbox = b.sandbox === true; const sendInvite = b.sendInvite !== false;
+  if (!companyName || !ownerName || !/^\S+@\S+\.\S+$/.test(email)) return res.status(400).json({ error: "company name, owner name and a valid email are required" });
+  if (password && password.length < 8) return res.status(400).json({ error: "password must be at least 8 characters (or leave it empty — the invite lets them choose one)" });
+  if (!password && !sendInvite) return res.status(400).json({ error: "set a password or send the invite email — otherwise they can't log in" });
+  if (!Number.isFinite(trialDays) || trialDays < 0 || trialDays > 90) return res.status(400).json({ error: "trial days must be between 0 (no trial) and 90" });
+  if (await db("users").whereRaw("lower(email) = ?", [email]).first()) return res.status(409).json({ error: "that email already has an account" });
+  const orgId = newId();
+  await db.transaction(async trx => {
+    await trx("organizations").insert({ id: orgId, name: companyName, paddle_sandbox: sandbox });
+    await trx("subscriptions").insert({ id: newId(), organization_id: orgId, plan_id: planId,
+      ...(trialDays > 0 ? { status: "trialing", current_period_end: new Date(Date.now() + trialDays * 86_400_000) } : { status: "awaiting_payment", current_period_end: new Date() }) });
+    await trx("ai_configs").insert({ id: newId(), organization_id: orgId });
+    // No password given → an unusable random one; the invite link sets the real one.
+    await trx("users").insert({ id: newId(), organization_id: orgId, name: ownerName, email, role: "OWNER",
+      password_hash: await bcrypt.hash(password || crypto.randomBytes(24).toString("hex"), 10) });
+  });
+  let invite: { sent: boolean; to?: string; error?: string } = { sent: false };
+  if (sendInvite) {
+    try { const r = await sendOwnerInvite(orgId); invite = { sent: true, to: r.to }; }
+    catch (e: any) { invite = { sent: false, error: String(e?.message || e) }; console.error("[invite] email failed:", invite.error); }
+  }
+  res.status(201).json({ ok: true, id: orgId, invite });
+});
+
+// ── Dashboard ────────────────────────────────────────────────────────────────
+const monthKey = (d: Date) => `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+const lastMonths = (n: number) => { const out: string[] = []; const d = new Date(); d.setUTCDate(1);
+  for (let i = n - 1; i >= 0; i--) { const x = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - i, 1)); out.push(monthKey(x)); } return out; };
+
+/** Everything the admin dashboard needs from our own database (live customers and test customers kept apart). */
+adminRouter.get("/dashboard", async (_req, res) => {
+  const [orgs, subs, userCounts, conns, failed] = await Promise.all([
+    db("organizations").select("id", "name", "created_at", "paddle_sandbox", "suspended_at"),
+    db("subscriptions").select("*"),
+    db("users").select("organization_id").count("* as c").groupBy("organization_id"),
+    db("whatsapp_connections").whereNot({ status: "DISCONNECTED" }).select("organization_id", "status"),
+    db("billing_events").where({ "billing_events.type": "payment_failed" }).where("billing_events.created_at", ">", new Date(Date.now() - 30 * 86_400_000))
+      .join("organizations", "billing_events.organization_id", "organizations.id")
+      .select("billing_events.id", "billing_events.created_at", "billing_events.organization_id", "organizations.name").orderBy("billing_events.created_at", "desc").limit(20),
+  ]);
+  const hidden = await adminOrgIds();
+  const subBy = new Map(subs.map((s: any) => [s.organization_id, s]));
+  const usersBy = new Map(userCounts.filter((u: any) => !hidden.has(u.organization_id)).map((u: any) => [u.organization_id, Number(u.c)]));
+  const months = lastMonths(12);
+  const states = ["trial", "awaiting_payment", "trial_expired", "active", "active_offline", "past_due", "canceled", "suspended"];
+  const blank = () => Object.fromEntries(states.map(k => [k, 0])) as Record<string, number>;
+  const byState = { live: blank(), test: blank() };
+  const signups = months.map(m => ({ month: m, live: 0, test: 0 }));
+  let mrrUsd = 0; const plans = { core_29: 0, pro_40: 0 };
+  const trialsEnding: any[] = []; const pastDue: any[] = [];
+  const customers = orgs.filter((o: any) => !hidden.has(o.id));
+  for (const o of customers) {
+    const sub = subBy.get(o.id); const st = orgState(o, sub); const kind = o.paddle_sandbox ? "test" : "live";
+    byState[kind][st] = (byState[kind][st] || 0) + 1;
+    const m = signups.find(x => x.month === monthKey(new Date(o.created_at))); if (m) m[kind]++;
+    if (kind === "live" && (st === "active" || st === "past_due") && sub) { mrrUsd += PLANS[(sub.plan_id as PlanId)]?.priceUsd || 0; plans[sub.plan_id as PlanId]++; }
+    const ent = entitlementsFor(sub);
+    if (st === "trial" && (ent.daysLeft ?? 99) <= 3) trialsEnding.push({ id: o.id, name: o.name, test: !!o.paddle_sandbox, endsAt: ent.periodEndsAt, daysLeft: ent.daysLeft });
+    if (st === "past_due") pastDue.push({ id: o.id, name: o.name, test: !!o.paddle_sandbox, planId: sub?.plan_id, since: sub?.updated_at });
+  }
+  res.json({
+    totals: { companies: customers.length, live: customers.filter((o: any) => !o.paddle_sandbox).length, test: customers.filter((o: any) => o.paddle_sandbox).length,
+      users: [...usersBy.values()].reduce((a, b) => a + b, 0), numbers: conns.filter((c: any) => !hidden.has(c.organization_id)).length,
+      numbersConnected: conns.filter((c: any) => c.status === "CONNECTED" && !hidden.has(c.organization_id)).length },
+    byState, signups, mrrUsd, payingByPlan: plans,
+    trialsEnding: trialsEnding.sort((a, b) => (a.daysLeft ?? 0) - (b.daysLeft ?? 0)), pastDue,
+    failedPayments: failed.map((f: any) => ({ id: f.id, at: f.created_at, orgId: f.organization_id, name: f.name })),
+  });
+});
+
+// ── Paddle report (straight from Paddle's API, cached 2 minutes) ────────────
+const paddleCache = new Map<string, { at: number; data: any }>();
+adminRouter.get("/paddle", async (req, res) => {
+  const env: PaddleEnv = req.query.env === "sandbox" ? "sandbox" : "production";
+  if (!paddleCfg(env).apiKey) return res.json({ env, connected: false });
+  const hit = paddleCache.get(env); if (hit && Date.now() - hit.at < 120_000 && req.query.refresh !== "1") return res.json(hit.data);
+  try {
+    const since = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() - 11, 1)).toISOString();
+    const [subsList, txns] = await Promise.all([
+      paddleList<any>(env, "/subscriptions?per_page=200&status=active,past_due,paused,trialing,canceled"),
+      paddleList<any>(env, `/transactions?per_page=30&status=completed,paid,past_due&billed_at[GTE]=${encodeURIComponent(since)}&order_by=billed_at[DESC]`, 20),
+    ]);
+    // Paddle customer → our company name (customers we know about)
+    const known = await db("subscriptions").join("organizations", "subscriptions.organization_id", "organizations.id")
+      .whereNotNull("paddle_customer_id").select("subscriptions.paddle_customer_id as cid", "organizations.id", "organizations.name");
+    const orgByCustomer = new Map(known.map((k: any) => [k.cid, { id: k.id, name: k.name }]));
+    const monthlyAmount = (s: any) => (s.items || []).reduce((sum: number, it: any) => {
+      const amt = Number(it.price?.unit_price?.amount || 0) * Number(it.quantity || 1) / 100;
+      const c = it.price?.billing_cycle || s.billing_cycle; if (!c) return sum;
+      const perMonth = c.interval === "year" ? amt / (12 * (c.frequency || 1)) : c.interval === "week" ? amt * 52 / 12 / (c.frequency || 1) : c.interval === "day" ? amt * 30 / (c.frequency || 1) : amt / (c.frequency || 1);
+      return sum + perMonth; }, 0);
+    const count = (st: string) => subsList.filter(s => s.status === st).length;
+    const mrr: Record<string, number> = {};
+    for (const s of subsList) if (s.status === "active" || s.status === "past_due") mrr[s.currency_code] = (mrr[s.currency_code] || 0) + monthlyAmount(s);
+    const months = lastMonths(12).map(m => ({ month: m, revenue: 0, payments: 0 }));
+    let currency = "USD";
+    for (const t of txns) {
+      if (t.status !== "completed" && t.status !== "paid") continue;
+      const m = months.find(x => x.month === monthKey(new Date(t.billed_at || t.created_at))); if (!m) continue;
+      m.revenue += Number(t.details?.totals?.grand_total || 0) / 100; m.payments++; currency = t.currency_code || currency;
+    }
+    const who = (cid: string) => orgByCustomer.get(cid) || null;
+    const data = {
+      env, connected: true, fetchedAt: new Date().toISOString(), currency,
+      subscriptions: { active: count("active"), pastDue: count("past_due"), paused: count("paused"), trialing: count("trialing"), canceled: count("canceled") },
+      mrr, revenueByMonth: months,
+      failing: [
+        ...subsList.filter(s => s.status === "past_due").map(s => ({ kind: "subscription_past_due", id: s.id, customerId: s.customer_id, org: who(s.customer_id),
+          amount: monthlyAmount(s), currency: s.currency_code, since: s.updated_at })),
+        ...txns.filter(t => t.status === "past_due").map(t => ({ kind: "payment_past_due", id: t.id, customerId: t.customer_id, org: who(t.customer_id),
+          amount: Number(t.details?.totals?.grand_total || 0) / 100, currency: t.currency_code, since: t.billed_at })),
+      ],
+      recentPayments: txns.filter(t => t.status === "completed" || t.status === "paid").slice(0, 10).map(t => ({ id: t.id, at: t.billed_at, org: who(t.customer_id),
+        amount: Number(t.details?.totals?.grand_total || 0) / 100, currency: t.currency_code, invoice: t.invoice_number || null })),
+    };
+    paddleCache.set(env, { at: Date.now(), data });
+    res.json(data);
+  } catch (e: any) { res.status(502).json({ env, connected: true, error: "Paddle: " + String(e?.message || e).replace(/^paddle_\d+:\s*/, "") }); }
+});
+
+/** What's connected (no secrets): Paddle live / sandbox, S3, SES, sandbox email domains. */
+adminRouter.get("/platform", async (_req, res) => {
+  const { paddleEnabled, sandboxEmailDomains } = await import("../services/paddle");
+  const { s3Enabled } = await import("../lib/storage");
+  const { emailEnabled } = await import("../services/mailer");
+  const { aiLive, aiProviderLabel } = await import("../services/ai/AiAgent");
+  res.json({
+    paddle: { live: paddleEnabled("production"), sandbox: paddleEnabled("sandbox"), liveWebhook: !!paddleCfg("production").webhookSecret, sandboxWebhook: !!paddleCfg("sandbox").webhookSecret },
+    sandboxEmailDomains: sandboxEmailDomains(),
+    storage: { s3: s3Enabled(), bucket: process.env.S3_BUCKET || null },
+    email: { enabled: emailEnabled(), from: process.env.EMAIL_FROM || null },
+    ai: { live: aiLive(), provider: aiProviderLabel() },
+  });
+});
+
+/** (Re)send the owner's invite email — cancels any earlier open invite. */
+adminRouter.post("/orgs/:id/invite", async (req, res) => {
+  try { const r = await sendOwnerInvite(req.params.id); res.json({ ok: true, to: r.to }); }
+  catch (e: any) { res.status(502).json({ error: "Couldn't send the invite: " + String(e?.message || e) }); }
 });

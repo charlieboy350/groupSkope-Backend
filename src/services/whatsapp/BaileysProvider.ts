@@ -328,6 +328,8 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
     for (const orgId of orgs) {
       const orgDir = path.join(authBaseDir(), orgId);
       if (fs.existsSync(path.join(orgDir, "creds.json"))) await migrateLegacySession(orgId, orgDir).catch(e => console.error("[wa] legacy session move failed", e?.message || e));
+      // Suspended companies stay offline until the superadmin reactivates them.
+      if ((await db("organizations").where({ id: orgId }).first("suspended_at").catch(() => null))?.suspended_at) continue;
       let conns: string[] = []; try { conns = fs.readdirSync(orgDir); } catch { continue; }
       for (const connectionId of conns) {
         if (!fs.existsSync(path.join(orgDir, connectionId, "creds.json"))) continue;
@@ -335,6 +337,24 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
         if (!row || row.status === "DISCONNECTED") continue;
         this.ensureSession(orgId, connectionId).catch(() => {}); n++; await sleep(500);
       }
+    }
+    return n;
+  }
+
+  /** Superadmin suspend: take every number of a company offline (sessions stay saved, nothing is logged out). */
+  async stopOrg(orgId: string): Promise<number> {
+    const rows = await db("whatsapp_connections").where({ organization_id: orgId }).whereNot({ status: "DISCONNECTED" }).select("id");
+    for (const r of rows) await this.stop(r.id).catch(() => {});
+    return rows.length;
+  }
+
+  /** Superadmin reactivate: reconnect a company's linked numbers from their saved sessions. */
+  async restoreOrg(orgId: string): Promise<number> {
+    const rows = await db("whatsapp_connections").where({ organization_id: orgId, status: "CONNECTED" }).select("id");
+    let n = 0;
+    for (const r of rows) {
+      if (!fs.existsSync(path.join(authBaseDir(), orgId, r.id, "creds.json"))) continue;
+      this.ensureSession(orgId, r.id).catch(() => {}); n++; await sleep(300);
     }
     return n;
   }

@@ -2,7 +2,7 @@ import { Router } from "express";
 import crypto from "crypto";
 import { isSandboxEmail } from "../services/paddle";
 import { sendEmail, sendSafe, welcomeEmail, resetPasswordEmail, appUrl } from "../services/mailer"; import bcrypt from "bcryptjs";
-import { db, newId } from "../lib/db"; import { getEntitlements } from "../services/access"; import { signToken, requireAuth, isSuperAdmin, isSuperAdminEmail, AuthRequest } from "../middleware/auth";
+import { db, newId } from "../lib/db"; import { getEntitlements } from "../services/access"; import { signToken, requireAuth, isSuperAdmin, isSuperAdminEmail, AuthRequest, orgSuspended, SUSPENDED_MSG } from "../middleware/auth";
 export const authRouter = Router();
 /** Public user payload — never includes password_hash. Allowlisted emails are promoted to PLATFORM_ADMIN. */
 const pub = (u: any) => { const sa = isSuperAdmin(u); return { id: u.id, email: u.email, name: u.name, role: sa ? "PLATFORM_ADMIN" : u.role, organizationId: u.organization_id, isSuperAdmin: sa }; };
@@ -42,9 +42,10 @@ authRouter.post("/register", async (req, res) => {
   res.status(201).json({ token: signToken(pub(user)), user: payload, onboardingCompleted: payload.onboardingCompleted, whatsappConnected: payload.whatsappConnected, selectedGroups: payload.selectedGroups });
 });
 authRouter.post("/login", async (req, res) => {
-  const user = await db("users").where({ email: req.body?.email || "" }).first();
+  const user = await db("users").whereRaw("lower(email) = lower(?)", [String(req.body?.email || "").trim()]).first();
   if (!user || !(await bcrypt.compare(req.body?.password || "", user.password_hash))) return res.status(401).json({ error: "Email or password is incorrect." });
   await promoteIfAllowlisted(user);
+  if (!isSuperAdmin(user) && await orgSuspended(user.organization_id)) return res.status(403).json({ error: SUSPENDED_MSG, code: "account_suspended" });
   const payload = await pubWithOnboarding(user);
   res.json({ token: signToken(pub(user)), user: payload, onboardingCompleted: payload.onboardingCompleted, whatsappConnected: payload.whatsappConnected, selectedGroups: payload.selectedGroups });
 });
@@ -89,7 +90,7 @@ authRouter.post("/change-password", requireAuth, async (req: AuthRequest, res) =
 });
 
 // ── Forgot password: emailed one-time link (1 hour) ─────────────────────────
-const tokenHash = (t: string) => crypto.createHash("sha256").update(t).digest("hex");
+import { tokenHash } from "../services/invites";
 
 /** Always answers the same way, so it can't be used to find out which emails have accounts. */
 authRouter.post("/forgot-password", async (req, res) => {
@@ -111,7 +112,7 @@ authRouter.post("/forgot-password", async (req, res) => {
 authRouter.post("/reset-password", async (req, res) => {
   const token = String(req.body?.token || ""); const password = String(req.body?.password || "");
   if (password.length < 8) return res.status(400).json({ error: "password must be at least 8 characters" });
-  const row = token ? await db("password_resets").where({ token_hash: tokenHash(token) }).first() : null;
+  const row = token ? await db("password_resets").where({ token_hash: tokenHash(token), purpose: "reset" }).first() : null;
   if (!row || row.used_at || new Date(row.expires_at).getTime() < Date.now()) return res.status(400).json({ error: "This reset link is invalid or has expired — ask for a new one." });
   await db.transaction(async trx => {
     await trx("users").where({ id: row.user_id }).update({ password_hash: await bcrypt.hash(password, 10), updated_at: new Date() });
@@ -119,4 +120,37 @@ authRouter.post("/reset-password", async (req, res) => {
     await trx("password_resets").where({ user_id: row.user_id }).whereNull("used_at").update({ used_at: new Date() });
   });
   res.json({ ok: true });
+});
+
+// ── Invites (accounts created by the platform admin) ────────────────────────
+const openInvite = async (token: string) => {
+  const row = token ? await db("password_resets").where({ token_hash: tokenHash(token), purpose: "invite" }).first() : null;
+  return row && !row.used_at && new Date(row.expires_at).getTime() > Date.now() ? row : null;
+};
+const INVITE_GONE = "This invite link is invalid, already used or expired — ask GroupSkope for a new one, or use “Forgot password”.";
+
+/** Who the invite is for (shown on the accept page). */
+authRouter.get("/invite", async (req, res) => {
+  const row = await openInvite(String(req.query.token || ""));
+  if (!row) return res.status(400).json({ error: INVITE_GONE });
+  const user = await db("users").where({ id: row.user_id }).first();
+  const org = user && await db("organizations").where({ id: user.organization_id }).first();
+  const ent = user ? await getEntitlements(user.organization_id) : null;
+  res.json({ email: user?.email, name: user?.name, company: org?.name, trialDays: ent?.state === "trial" ? ent.daysLeft : 0, awaitingPayment: !!ent?.awaitingPayment, planId: ent?.planId });
+});
+
+/** Set a password from the invite and log straight in. */
+authRouter.post("/accept-invite", async (req, res) => {
+  const password = String(req.body?.password || "");
+  if (password.length < 8) return res.status(400).json({ error: "password must be at least 8 characters" });
+  const row = await openInvite(String(req.body?.token || ""));
+  if (!row) return res.status(400).json({ error: INVITE_GONE });
+  await db.transaction(async trx => {
+    await trx("users").where({ id: row.user_id }).update({ password_hash: await bcrypt.hash(password, 10), updated_at: new Date() });
+    await trx("password_resets").where({ user_id: row.user_id }).whereNull("used_at").update({ used_at: new Date() });
+  });
+  const user = await db("users").where({ id: row.user_id }).first();
+  if (await orgSuspended(user.organization_id)) return res.status(403).json({ error: SUSPENDED_MSG, code: "account_suspended" });
+  const payload = await pubWithOnboarding(user);
+  res.json({ token: signToken(pub(user)), user: payload, onboardingCompleted: payload.onboardingCompleted });
 });

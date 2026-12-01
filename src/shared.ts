@@ -37,13 +37,14 @@ export const TRIAL_BLOCKED_FEATURES: Feature[] = ["automation_rules", "ai_robot"
 export const FEATURE_NAMES: Record<Feature, string> = { inbox: "Shared inbox", campaigns: "Campaigns", ticketing: "Tickets",
   integrations: "Slack / ClickUp / Jira", automation_rules: "Automation rules", ai_robot: "AI robot" };
 
-export type AccessState = "trial" | "active" | "past_due" | "expired";
+export type AccessState = "trial" | "active" | "past_due" | "expired" | "suspended";
 export interface Entitlements {
   state: AccessState; planId: PlanId; features: Feature[];
   /** null = no limit */ maxGroups: number | null;
   /** false once the trial / paid period is over: no campaigns, replies or AI until they subscribe */ canSend: boolean;
   /** AI robot, automations and voice-note transcripts */ canUseAi: boolean;
   periodEndsAt: string | null; daysLeft: number | null;
+  /** Created without a free trial: must pay (Paddle checkout) before using the app */ awaitingPayment: boolean;
 }
 type SubLike = { plan_id?: string | null; status?: string | null; current_period_end?: string | Date | null; cancel_at_period_end?: boolean | null } | null | undefined;
 
@@ -55,6 +56,7 @@ export function entitlementsFor(sub: SubLike, now: number = Date.now()): Entitle
   const status = String(sub?.status || "trialing");
   let state: AccessState;
   if (!sub) state = "expired";
+  else if (status === "awaiting_payment") state = "expired";                  // created without a trial — pay first
   else if (status === "trialing") state = ended || end === null ? "expired" : "trial";
   else if (status === "past_due") state = "past_due";                       // Paddle is retrying the card — keep working, show a warning
   else if (status === "canceled" || status === "paused") state = ended || end === null ? "expired" : "active";
@@ -68,6 +70,7 @@ export function entitlementsFor(sub: SubLike, now: number = Date.now()): Entitle
     canUseAi: features.includes("ai_robot"),
     periodEndsAt: end ? new Date(end).toISOString() : null,
     daysLeft: end ? Math.max(0, Math.ceil((end - now) / 86_400_000)) : null,
+    awaitingPayment: status === "awaiting_payment",
   };
 }
 

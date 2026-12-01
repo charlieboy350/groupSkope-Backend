@@ -67,3 +67,18 @@ export function resetPasswordEmail(name: string, url: string): Pick<Email, "subj
     text: `Hi ${name || "there"},\n\nReset your GroupSkope password (link valid for 1 hour, one use):\n${url}\n\nDidn't ask for this? Ignore this email.\n`,
   };
 }
+
+export function inviteEmail(o: { name: string; company: string; url: string; trialDays: number; planName: string }): Pick<Email, "subject" | "html" | "text"> {
+  const offer = o.trialDays > 0
+    ? `Your ${o.trialDays}-day free trial of the ${o.planName} plan is ready — no card needed.`
+    : `Your ${o.planName} plan is ready — you'll choose how to pay right after setting your password.`;
+  return {
+    subject: `You're invited to GroupSkope — ${o.company}`,
+    html: layout(`Welcome to GroupSkope, ${o.name || "there"} 👋`,
+      `<p style="margin:0 0 12px">We've set up <b>${esc(o.company)}</b> on GroupSkope — every WhatsApp group in scope: campaigns, tickets and AI replies in one place.</p>
+       <p style="margin:0 0 12px">${esc(offer)}</p>
+       <p style="margin:0 0 12px;color:#64748b;font-size:13px">The link works for 7 days.</p>`,
+      { label: "Set your password", url: o.url }),
+    text: `Welcome to GroupSkope, ${o.name || "there"}!\n\nWe've set up ${o.company} on GroupSkope. ${offer}\n\nSet your password (link valid for 7 days):\n${o.url}\n`,
+  };
+}

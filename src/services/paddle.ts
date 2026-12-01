@@ -7,14 +7,14 @@ import { post as walletPost, topupCreditMicros, usd } from "./wallet";
  * Paddle Billing (merchant of record) — monthly subscriptions for the Core / Pro plans + AI-wallet top-ups.
  *
  * Two Paddle environments side by side, chosen PER COMPANY (organizations.paddle_sandbox):
- *   sandbox    → test companies: owner signed up with a PADDLE_SANDBOX_EMAIL_DOMAINS address (or set by the superadmin)
+ *   sandbox    → test companies: created / switched to Test mode by the superadmin (optionally: sign-ups from PADDLE_SANDBOX_EMAIL_DOMAINS)
  *   production → everyone else
  * Each environment is inert until its keys are set — that company's billing then runs in offline mode.
  *
  * Env (per environment: PADDLE_SANDBOX_<KEY> and PADDLE_LIVE_<KEY>):
  *   API_KEY, CLIENT_TOKEN, WEBHOOK_SECRET, PRICE_CORE, PRICE_PRO, TOPUP_PRICES (pri_a:10,pri_b:25)
  * Older single-set config still works: PADDLE_<KEY> applies to the environment named by PADDLE_ENV (sandbox|production).
- *   PADDLE_SANDBOX_EMAIL_DOMAINS=nerdstech.io,nerdstech.co   sign-ups from these domains get sandbox billing
+ *   PADDLE_SANDBOX_EMAIL_DOMAINS=   optional; empty (default) = no sign-up is ever put on sandbox automatically
  */
 export type PaddleEnv = "sandbox" | "production";
 export const PADDLE_ENVS: PaddleEnv[] = ["sandbox", "production"];
@@ -36,7 +36,7 @@ const apiBase = (env: PaddleEnv) => (env === "production" ? "https://api.paddle.
 
 /** Email domains whose sign-ups are test companies (Paddle sandbox). */
 export const sandboxEmailDomains = () =>
-  String(process.env.PADDLE_SANDBOX_EMAIL_DOMAINS ?? "nerdstech.io,nerdstech.co").split(",").map(d => d.trim().toLowerCase().replace(/^@/, "")).filter(Boolean);
+  String(process.env.PADDLE_SANDBOX_EMAIL_DOMAINS ?? "").split(",").map(d => d.trim().toLowerCase().replace(/^@/, "")).filter(Boolean);
 export const isSandboxEmail = (email?: string | null) => { const d = String(email || "").toLowerCase().split("@")[1]; return !!d && sandboxEmailDomains().includes(d); };
 /** Which Paddle environment a company pays through. */
 export async function paddleEnvFor(orgId: string): Promise<PaddleEnv> {
@@ -61,6 +61,19 @@ export async function paddle<T = any>(env: PaddleEnv, method: string, path: stri
   const j: any = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(`paddle_${r.status}: ${j?.error?.detail || j?.error?.code || r.statusText}`);
   return j.data as T;
+}
+
+/** GET a Paddle list endpoint and follow its pagination (meta.pagination.next), up to maxPages pages. */
+export async function paddleList<T = any>(env: PaddleEnv, path: string, maxPages = 10): Promise<T[]> {
+  const out: T[] = []; let url: string | null = apiBase(env) + path;
+  for (let page = 0; url && page < maxPages; page++) {
+    const r: Response = await fetch(url, { headers: { Authorization: `Bearer ${paddleCfg(env).apiKey}` }, signal: AbortSignal.timeout(20_000) });
+    const j: any = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(`paddle_${r.status}: ${j?.error?.detail || j?.error?.code || r.statusText}`);
+    out.push(...(j.data || []));
+    url = j.meta?.pagination?.has_more ? j.meta.pagination.next : null;
+  }
+  return out;
 }
 
 /** Verify `Paddle-Signature: ts=…;h1=…` — HMAC-SHA256 over `${ts}:${rawBody}` with the webhook secret. */

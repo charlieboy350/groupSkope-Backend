@@ -6,9 +6,23 @@ import { getEntitlements, featureBlock, sendBlock } from "../services/access";
 export interface AuthRequest extends Request { user?: { id: string; organizationId: string; email: string; role: string; isSuperAdmin?: boolean } }
 const SECRET = process.env.JWT_SECRET || "change-me-dev-secret";
 export const signToken = (u: { id: string; organizationId: string; email: string; role: string; isSuperAdmin?: boolean }) => jwt.sign(u, SECRET, { expiresIn: "7d" });
-export function requireAuth(req: AuthRequest, res: Response, next: NextFunction) {
+// Suspension check per request, cached briefly (superadmin changes apply within SUSPEND_TTL or instantly via clearSuspensionCache).
+const SUSPEND_TTL = 30_000;
+const suspendCache = new Map<string, { at: number; suspended: boolean }>();
+export async function orgSuspended(orgId: string): Promise<boolean> {
+  const hit = suspendCache.get(orgId); if (hit && Date.now() - hit.at < SUSPEND_TTL) return hit.suspended;
+  const o = await db("organizations").where({ id: orgId }).first("suspended_at");
+  const suspended = !!o?.suspended_at; suspendCache.set(orgId, { at: Date.now(), suspended }); return suspended;
+}
+export const clearSuspensionCache = (orgId: string) => suspendCache.delete(orgId);
+export const SUSPENDED_MSG = "This account has been suspended. Please contact GroupSkope support.";
+
+export async function requireAuth(req: AuthRequest, res: Response, next: NextFunction) {
   const h = req.headers.authorization; if (!h?.startsWith("Bearer ")) return res.status(401).json({ error: "unauthorized" });
-  try { req.user = jwt.verify(h.slice(7), SECRET) as AuthRequest["user"]; next(); } catch { return res.status(401).json({ error: "invalid token" }); }
+  try { req.user = jwt.verify(h.slice(7), SECRET) as AuthRequest["user"]; } catch { return res.status(401).json({ error: "invalid token" }); }
+  if (!isSuperAdmin(req.user) && req.user?.organizationId && await orgSuspended(req.user.organizationId).catch(() => false))
+    return res.status(403).json({ error: SUSPENDED_MSG, code: "account_suspended" });
+  next();
 }
 /** Platform superadmin allowlist: SUPERADMIN_EMAILS in apps/api/.env (comma-separated). No emails are hardcoded. */
 export const superAdminEmails = (): string[] =>
