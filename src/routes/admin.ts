@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { db } from "../lib/db";
 import { requireAuth, requireSuperAdmin, isSuperAdmin, AuthRequest } from "../middleware/auth";
-import { PLANS, PlanId, entitlementsFor } from "../shared";
+import { PLANS, PlanId, entitlementsFor, TERMS_VERSION } from "../shared";
 import bcrypt from "bcryptjs";
 import { newId } from "../lib/db";
 import { paddleList, paddleCfg, PaddleEnv } from "../services/paddle";
@@ -224,7 +224,9 @@ adminRouter.post("/orgs", async (req: AuthRequest, res) => {
     await trx("ai_configs").insert({ id: newId(), organization_id: orgId });
     // No password given → an unusable random one; the invite link sets the real one.
     await trx("users").insert({ id: newId(), organization_id: orgId, name: ownerName, email, role: "OWNER",
-      password_hash: await bcrypt.hash(password || crypto.randomBytes(24).toString("hex"), 10) });
+      password_hash: await bcrypt.hash(password || crypto.randomBytes(24).toString("hex"), 10),
+      // Ticked by default in the admin form: the customer agreed to the Terms (e.g. in their contract); otherwise they accept on the invite page.
+      ...(b.termsAccepted !== false ? { terms_accepted_at: new Date(), terms_version: TERMS_VERSION } : {}) });
   });
   let invite: { sent: boolean; to?: string; error?: string } = { sent: false };
   if (sendInvite) {

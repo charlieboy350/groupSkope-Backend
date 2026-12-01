@@ -1,6 +1,7 @@
 import { Router } from "express";
 import crypto from "crypto";
 import { isSandboxEmail } from "../services/paddle";
+import { TERMS_VERSION } from "../shared";
 import { sendEmail, sendSafe, welcomeEmail, resetPasswordEmail, appUrl } from "../services/mailer"; import bcrypt from "bcryptjs";
 import { db, newId } from "../lib/db"; import { getEntitlements } from "../services/access"; import { signToken, requireAuth, isSuperAdmin, isSuperAdminEmail, AuthRequest, orgSuspended, SUSPENDED_MSG } from "../middleware/auth";
 export const authRouter = Router();
@@ -24,8 +25,9 @@ const promoteIfAllowlisted = async (u: any) => {
   return u;
 };
 authRouter.post("/register", async (req, res) => {
-  const { name, email, password, orgName, planId } = req.body ?? {};
+  const { name, email, password, orgName, planId, acceptTerms } = req.body ?? {};
   if (!email || !password || !name) return res.status(400).json({ error: "name, email, password required" });
+  if (acceptTerms !== true) return res.status(400).json({ error: "Please accept the Terms of Service and Privacy Policy to create an account." });
   if (await db("users").where({ email }).first()) return res.status(409).json({ error: "email already registered" });
   const orgId = newId();
   await db.transaction(async trx => {
@@ -34,7 +36,8 @@ authRouter.post("/register", async (req, res) => {
     await trx("subscriptions").insert({ id: newId(), organization_id: orgId, plan_id: planId === "pro_40" ? "pro_40" : "core_29",
       current_period_end: new Date(Date.now() + 14 * 86400_000) }); // 14-day trial
     await trx("ai_configs").insert({ id: newId(), organization_id: orgId });
-    await trx("users").insert({ id: newId(), organization_id: orgId, name, email, role: isSuperAdminEmail(email) ? "PLATFORM_ADMIN" : "OWNER", password_hash: await bcrypt.hash(password, 10) });
+    await trx("users").insert({ id: newId(), organization_id: orgId, name, email, role: isSuperAdminEmail(email) ? "PLATFORM_ADMIN" : "OWNER", password_hash: await bcrypt.hash(password, 10),
+      terms_accepted_at: new Date(), terms_version: TERMS_VERSION });
   });
   const user = await db("users").where({ email }).first();
   sendSafe({ to: user.email, ...welcomeEmail(user.name) }); // fire-and-forget: never blocks sign-up
@@ -143,10 +146,11 @@ authRouter.get("/invite", async (req, res) => {
 authRouter.post("/accept-invite", async (req, res) => {
   const password = String(req.body?.password || "");
   if (password.length < 8) return res.status(400).json({ error: "password must be at least 8 characters" });
+  if (req.body?.acceptTerms !== true) return res.status(400).json({ error: "Please accept the Terms of Service and Privacy Policy." });
   const row = await openInvite(String(req.body?.token || ""));
   if (!row) return res.status(400).json({ error: INVITE_GONE });
   await db.transaction(async trx => {
-    await trx("users").where({ id: row.user_id }).update({ password_hash: await bcrypt.hash(password, 10), updated_at: new Date() });
+    await trx("users").where({ id: row.user_id }).update({ password_hash: await bcrypt.hash(password, 10), updated_at: new Date(), terms_accepted_at: new Date(), terms_version: TERMS_VERSION });
     await trx("password_resets").where({ user_id: row.user_id }).whereNull("used_at").update({ used_at: new Date() });
   });
   const user = await db("users").where({ id: row.user_id }).first();
