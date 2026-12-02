@@ -25,7 +25,7 @@ async function canSelectAnother(orgId: string) {
   const n = Number((await db("wa_groups").where({ organization_id: orgId, selected: true, kind: "group" }).whereNull("left_at").count<{ c: string }[]>("id as c"))[0].c);
   return { ok: n < ent.maxGroups, ent };
 }
-groupsRouter.patch("/:id/select", async (req: AuthRequest, res) => {
+groupsRouter.patch("/:id/select", canManage, async (req: AuthRequest, res) => {
   const orgId = req.user!.organizationId;
   if (req.body?.selected) {
     const g = await db("wa_groups").where({ id: req.params.id, organization_id: orgId, kind: "group" }).first();
@@ -47,8 +47,10 @@ const providerError = (res: Response, e: any) => {
   const code = prefix in CLIENT_ERRORS ? prefix : "whatsapp_provider_error";
   res.status(CLIENT_ERRORS[code] || 502).json({ code, error: code === "whatsapp_provider_error" ? `WhatsApp: ${msg}` : msg.slice(prefix.length + 1).trim() || msg });
 };
-const canManage = (req: AuthRequest, res: Response, next: () => void) =>
-  ["OWNER", "ADMIN", "PLATFORM_ADMIN"].includes(req.user!.role) ? next() : res.status(403).json({ code: "forbidden", error: "Only workspace owners and admins can manage groups." });
+/** Groups are managed only by the workspace owner (who created the account) — never by invited teammates. */
+function canManage(req: AuthRequest, res: Response, next: () => void) {
+  return ["OWNER", "PLATFORM_ADMIN"].includes(req.user!.role) ? next() : res.status(403).json({ code: "owner_only", error: "Only the workspace owner can manage groups." });
+}
 const MAX_PHONES = 256; // WhatsApp's own group size limit is 1024; keep one request sane.
 const DISAPPEARING = [0, 86400, 604800, 7776000]; // off, 24 h, 7 days, 90 days
 
@@ -71,7 +73,7 @@ const wrap = (fn: (req: AuthRequest, res: Response, g: any) => Promise<any>) => 
 };
 
 /** Live details from WhatsApp: description, settings, members and their roles. */
-groupsRouter.get("/:id/info", wrap(async (req, res, g) => {
+groupsRouter.get("/:id/info", canManage, wrap(async (req, res, g) => {
   const info = await getWhatsAppProvider().getGroupInfo(req.user!.organizationId, g.connection_id, g.wa_group_id);
   await syncRow(g.id, info);
   res.json({ ...info, id: g.id, connectionId: g.connection_id, selected: g.selected });
