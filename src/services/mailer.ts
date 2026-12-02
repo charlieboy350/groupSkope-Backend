@@ -93,3 +93,11 @@ export function memberInviteEmail(o: { name: string; company: string; inviter: s
     text: `Hi ${o.name || "there"},\n\n${o.inviter} added you to ${o.company} on groupSkope. Set your password (link valid for 7 days):\n${o.url}\n`,
   };
 }
+
+export function slaBreachEmail(o: { name: string; number: number; title: string; priority: string; group: string | null; dueAt: Date; url: string }): Pick<Email, "subject" | "html" | "text"> {
+  const subject = `Ticket #${o.number} is past its SLA: ${o.title.slice(0, 80)}`;
+  const due = o.dueAt.toUTCString();
+  return { subject,
+    html: layout(`Ticket #${o.number} is overdue`, `<p>Hi ${esc(o.name)},</p><p><b>${esc(o.title)}</b> (${esc(o.priority.toLowerCase())} priority${o.group ? `, from ${esc(o.group)}` : ""}) was due <b>${esc(due)}</b> and is still open.</p>`, { label: "Open the ticket", url: o.url }),
+    text: `Hi ${o.name},\n\nTicket #${o.number} "${o.title}" (${o.priority.toLowerCase()} priority${o.group ? `, from ${o.group}` : ""}) was due ${due} and is still open.\n\nOpen it: ${o.url}\n` };
+}

@@ -13,7 +13,9 @@ export const WEBHOOK_EVENTS = {
   "message.received": "A new message arrived in a group",
   "message.sent": "A message was sent to a group (from groupSkope, the API or the phone)",
   "ticket.created": "A ticket was created",
-  "ticket.updated": "A ticket's status, priority, title or assignee changed",
+  "ticket.updated": "A ticket's status, priority, title, description, assignee or due time changed",
+  "ticket.commented": "A teammate added a comment to a ticket",
+  "ticket.sla_breached": "An open ticket passed its SLA due time",
   "group.created": "A WhatsApp group was created from groupSkope or the API",
   "group.members_changed": "People joined, left, were added/removed or made/removed as admins",
 } as const;

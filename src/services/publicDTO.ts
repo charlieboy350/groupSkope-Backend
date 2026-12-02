@@ -8,6 +8,6 @@ export const publicMessage = (m: any, g?: any) => ({
 
 /** A ticket as the API and webhooks describe it. */
 export const publicTicket = (t: any) => ({
-  id: t.id, title: t.title, description: t.description || null, status: t.status, priority: t.priority,
+  id: t.id, number: t.number ?? null, title: t.title, description: t.description || null, status: t.status, priority: t.priority,
   assigneeId: t.assignee_id || null, messageId: t.message_id || null, slaDueAt: t.sla_due_at || null,
-  createdAt: t.created_at || null, updatedAt: t.updated_at || null });
+  slaBreachedAt: t.sla_breached_at || null, resolvedAt: t.resolved_at || null, source: t.source || null, createdAt: t.created_at || null, updatedAt: t.updated_at || null });

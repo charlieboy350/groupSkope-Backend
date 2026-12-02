@@ -6,7 +6,7 @@ import { whatsappRouter } from "./routes/whatsapp"; import { groupsRouter } from
 import { messagesRouter } from "./routes/messages"; import { campaignsRouter } from "./routes/campaigns";
 import { ticketsRouter } from "./routes/tickets"; import { automationsRouter } from "./routes/automations";
 import { integrationsRouter } from "./routes/integrations"; import { billingRouter, paddleWebhook } from "./routes/billing";
-import { adminRouter } from "./routes/admin"; import { developerRouter } from "./routes/developer"; import { v1Router } from "./routes/v1"; import { startWebhookWorker } from "./services/webhooks"; import { inboxRouter } from "./routes/inbox"; import { contactsRouter } from "./routes/contacts"; import { reportsRouter } from "./routes/reports"; import { teamRouter } from "./routes/team"; import { getWhatsAppProvider } from "./services/whatsapp"; import { startCampaignScheduler } from "./services/campaignProcessor";
+import { adminRouter } from "./routes/admin"; import { developerRouter } from "./routes/developer"; import { v1Router } from "./routes/v1"; import { startWebhookWorker } from "./services/webhooks"; import { startSlaWatcher } from "./services/tickets"; import { inboxRouter } from "./routes/inbox"; import { contactsRouter } from "./routes/contacts"; import { reportsRouter } from "./routes/reports"; import { teamRouter } from "./routes/team"; import { getWhatsAppProvider } from "./services/whatsapp"; import { startCampaignScheduler } from "./services/campaignProcessor";
 const app = express();
 // CORS: in production set CORS_ORIGIN to your Vercel URL(s), comma-separated (e.g. https://app.groupskope.com,https://groupskope.vercel.app).
 // Unset = allow any origin (local dev only).
@@ -36,9 +36,10 @@ const port = Number(process.env.PORT || 4000);
 if (require.main === module) app.listen(port, () => {
   console.log(`API on http://localhost:${port}`);
   // DISABLE_BACKGROUND_JOBS=1 (local live mode): only the EC2 server reconnects WhatsApp and sends scheduled campaigns.
-  if (process.env.DISABLE_BACKGROUND_JOBS === "1") { console.log("Background jobs disabled (WhatsApp reconnect, campaign scheduler, webhook deliveries)"); return; }
+  if (process.env.DISABLE_BACKGROUND_JOBS === "1") { console.log("Background jobs disabled (WhatsApp reconnect, campaign scheduler, webhook deliveries, SLA alerts)"); return; }
   startCampaignScheduler();
   startWebhookWorker();
+  startSlaWatcher();
   const provider: any = getWhatsAppProvider();
   if (typeof provider.restoreAllSessions === "function")
     provider.restoreAllSessions().then((n: number) => n && console.log(`WhatsApp: reconnecting ${n} linked number(s)`)).catch(() => {});

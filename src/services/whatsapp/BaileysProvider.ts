@@ -294,6 +294,13 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
     if (!jid || !jid.endsWith("@g.us")) return "not_group"; // DMs, status@broadcast, newsletters
     const content: any = normalizeMessageContent(msg.message); // unwraps ephemeral / view-once / edited / doc-with-caption
     if (!content) { debug(orgId, `skip ${jid}: no content (stub=${msg.messageStubType ?? "-"} ${JSON.stringify(msg.messageStubParameters || [])})`); return "no_content"; }
+    // The team reacted from the phone (🎫 → ticket, ✅ → resolve). Only live reactions, so a history sync never replays them.
+    if (content.reactionMessage) {
+      const r = content.reactionMessage;
+      if (live && msg.key.fromMe && r.key?.id && r.text)
+        import("../tickets").then(m => m.handleReaction(orgId, r.key.id, r.text)).catch(e => debug(orgId, `reaction ticket failed: ${e?.message || e}`));
+      return "reaction";
+    }
     const body = extractBody(content);
     if (!body) { debug(orgId, `skip ${jid}: unsupported type ${Object.keys(content).join(",")}`); return "no_body"; }
     const group = await db("wa_groups").where({ organization_id: orgId, connection_id: s.connectionId, wa_group_id: jid }).first();
