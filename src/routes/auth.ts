@@ -46,7 +46,14 @@ export const onboardingState = async (organizationId: string) => {
 };
 /** User payload enriched with onboarding state (fields live both on `user` and at response top level). */
 const pubWithOnboarding = async (u: any) => ({ ...pub(u), ...profile(u), ...(await onboardingState(u.organization_id)), entitlements: await getEntitlements(u.organization_id), trialBlocked: await trialBlock(u.organization_id),
-  organizationName: (await db("organizations").where({ id: u.organization_id }).first("name"))?.name || null });
+  organizationName: (await db("organizations").where({ id: u.organization_id }).first("name"))?.name || null,
+  workspaces: await workspacesOf(u) });
+/** Every workspace this email is on (one account per workspace) — the top-right menu switches between them. */
+async function workspacesOf(u: any) {
+  const accounts = await db("users as u").join("organizations as o", "o.id", "u.organization_id")
+    .whereRaw("lower(u.email) = lower(?)", [u.email]).orderBy("o.name", "asc").select("u.organization_id", "u.role", "o.name");
+  return accounts.map((a: any) => ({ organizationId: a.organization_id, name: a.name, role: a.role, current: a.organization_id === u.organization_id }));
+}
 /** Persist the PLATFORM_ADMIN promotion so the role is visible in the DB / admin user list. */
 const promoteIfAllowlisted = async (u: any) => {
   if (u && u.role !== "PLATFORM_ADMIN" && isSuperAdminEmail(u.email)) { await db("users").where({ id: u.id }).update({ role: "PLATFORM_ADMIN" }); u.role = "PLATFORM_ADMIN"; }
@@ -162,6 +169,32 @@ authRouter.post("/change-password", requireAuth, async (req: AuthRequest, res) =
   if (String(newPassword || "").length < 8) return res.status(400).json({ error: "new password must be at least 8 characters" });
   await db("users").where({ id: user.id }).update({ password_hash: await bcrypt.hash(String(newPassword), 10), updated_at: new Date() });
   res.json({ ok: true });
+});
+
+/** Open another workspace this email is on, without logging in again. The email must be confirmed (it proves
+ *  the inbox is theirs); a teammate invite not yet accepted is accepted by switching into it. */
+authRouter.post("/switch-workspace", requireAuth, async (req: AuthRequest, res) => {
+  const me = await db("users").where({ id: req.user!.id }).first();
+  const orgId = String(req.body?.organizationId || "");
+  if (!me) return res.status(401).json({ error: "Please log in again." });
+  if (!me.email_verified_at && !isSuperAdmin(me)) return res.status(403).json({ error: "Confirm your email first — then you can switch workspaces.", code: "email_not_verified" });
+  const target = await db("users").whereRaw("lower(email) = lower(?)", [me.email]).where({ organization_id: orgId }).first();
+  if (!target) return res.status(404).json({ error: "You're not on that workspace's team." });
+  if (!isSuperAdmin(target) && await orgSuspended(target.organization_id)) return res.status(403).json({ error: SUSPENDED_MSG, code: "account_suspended" });
+  const openInviteRow = await db("password_resets").where({ user_id: target.id, purpose: "invite" }).whereNull("used_at").first();
+  if (openInviteRow || !target.email_verified_at) {
+    // Same inbox, same person: accept the pending invite and use the password they already have.
+    await db.transaction(async trx => {
+      if (openInviteRow) {
+        await trx("password_resets").where({ user_id: target.id, purpose: "invite" }).whereNull("used_at").update({ used_at: new Date() });
+        await trx("users").where({ id: target.id }).update({ password_hash: me.password_hash, updated_at: new Date() });
+      }
+      await trx("users").where({ id: target.id }).whereNull("email_verified_at").update({ email_verified_at: new Date() });
+    });
+  }
+  const user = await promoteIfAllowlisted(await db("users").where({ id: target.id }).first());
+  const payload = await pubWithOnboarding(user);
+  res.json({ token: signToken(pub(user)), user: payload, onboardingCompleted: payload.onboardingCompleted });
 });
 
 // ── Forgot password: emailed one-time link (1 hour) ─────────────────────────
