@@ -33,7 +33,7 @@ export interface WaGroupDTO { id: string; waGroupId: string; name: string; parti
 // integrations, AI or automations. When the trial (or a cancelled plan) ends without a paid subscription, every
 // screen shows the plans until they subscribe.
 export const TRIAL_DAYS = 14;
-/** Version of the Terms of Service & Privacy Policy users accept (keep in sync with frontend/lib/legal.ts). */
+/** Version of the Terms of Service & Privacy Policy users accept (keep in sync with LEGAL.version in frontend/lib/legal.ts). */
 export const TERMS_VERSION = "2026-12-02";
 export const TRIAL_MAX_GROUPS = 3;
 export const TRIAL_MAX_CAMPAIGNS = 5;

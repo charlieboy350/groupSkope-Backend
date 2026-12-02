@@ -8,7 +8,9 @@ export const authRouter = Router();
 /** Public user payload — never includes password_hash. Allowlisted emails are promoted to PLATFORM_ADMIN. */
 const pub = (u: any) => { const sa = isSuperAdmin(u); return { id: u.id, email: u.email, name: u.name, role: sa ? "PLATFORM_ADMIN" : u.role, organizationId: u.organization_id, isSuperAdmin: sa }; };
 /** Profile fields for /me (kept out of the JWT — the avatar can be a few KB). */
-const profile = (u: any) => ({ avatarUrl: u.avatar_url || null, phone: u.phone || null, jobTitle: u.job_title || null });
+const profile = (u: any) => ({ avatarUrl: u.avatar_url || null, phone: u.phone || null, jobTitle: u.job_title || null,
+  /** Which Terms version this user accepted; the app asks again whenever TERMS_VERSION moves on. */
+  termsVersion: u.terms_version || null, needsTermsAcceptance: u.terms_version !== TERMS_VERSION });
 /** Onboarding = org has a CONNECTED WhatsApp connection AND at least 1 selected group. Drives wizard vs dashboard routing. */
 export const onboardingState = async (organizationId: string) => {
   const conn = await db("whatsapp_connections").where({ organization_id: organizationId, status: "CONNECTED" }).first();
@@ -58,6 +60,14 @@ authRouter.get("/me", requireAuth, async (req: AuthRequest, res) => {
   await promoteIfAllowlisted(user);
   const payload = await pubWithOnboarding(user);
   res.json({ user: payload, onboardingCompleted: payload.onboardingCompleted, whatsappConnected: payload.whatsappConnected, selectedGroups: payload.selectedGroups });
+});
+
+/** Accept the current Terms of Service & Privacy Policy (existing users, after the terms change). */
+authRouter.post("/accept-terms", requireAuth, async (req: AuthRequest, res) => {
+  if (req.body?.acceptTerms !== true) return res.status(400).json({ error: "Please accept the Terms of Service and Privacy Policy." });
+  if (req.body?.version !== undefined && req.body.version !== TERMS_VERSION) return res.status(409).json({ error: "The terms have changed — reload the page and review the latest version.", termsVersion: TERMS_VERSION });
+  await db("users").where({ id: req.user!.id }).update({ terms_accepted_at: new Date(), terms_version: TERMS_VERSION, updated_at: new Date() });
+  res.json({ ok: true, termsVersion: TERMS_VERSION });
 });
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
