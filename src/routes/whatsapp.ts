@@ -2,6 +2,7 @@ import { clearDirectChatsCache } from "../services/whatsapp/BaileysProvider";
 import { checkLinkedNumber } from "../services/trialGuard";
 import { isVerified, EMAIL_NOT_VERIFIED } from "../services/emailVerification";
 import { isSuperAdmin } from "../middleware/auth";
+import { getEntitlements } from "../services/access";
 /** Linking a number needs a confirmed email (stops throwaway sign-ups from reaching a trial). Sends the 403 itself. */
 async function needsVerifiedEmail(req: AuthRequest, res: any): Promise<boolean> {
   if (isSuperAdmin(req.user) || await isVerified(req.user!.id)) return false;
@@ -69,7 +70,8 @@ whatsappRouter.get("/numbers", async (req: AuthRequest, res) => {
     .whereNotExists(db("wa_groups").whereRaw("wa_groups.connection_id = whatsapp_connections.id")).del();
   const rows = await conns().where({ organization_id: orgId }).whereIn("status", ACTIVE).orderBy("created_at");
   const numbers = await Promise.all(rows.map((r: any) => numberDTO(orgId, r)));
-  res.json({ numbers, max: MAX_NUMBERS(), provider: getWhatsAppProvider().name });
+  const ent = await getEntitlements(orgId);
+  res.json({ numbers, max: Math.min(MAX_NUMBERS(), ent.maxNumbers ?? Infinity), trialLimited: ent.maxNumbers !== null, provider: getWhatsAppProvider().name });
 });
 
 /** Add a number: reuses an unlinked pending row if there is one, so repeated "Add number" clicks don't pile up rows. */
@@ -79,6 +81,9 @@ whatsappRouter.post("/numbers", async (req: AuthRequest, res) => {
   const pending = await conns().where({ organization_id: orgId, status: "PENDING_QR" }).whereNull("phone_number").orderBy("created_at", "desc").first();
   if (pending) return res.json({ number: await numberDTO(orgId, pending) });
   const n = Number((await conns().where({ organization_id: orgId }).whereIn("status", ACTIVE).count<{ c: string }[]>("id as c"))[0].c);
+  // Free trial: one number. Paying workspaces: the platform limit.
+  const ent = await getEntitlements(orgId);
+  if (ent.maxNumbers !== null && n >= ent.maxNumbers) return res.status(402).json({ error: "The free trial includes one WhatsApp number. Choose a plan to link more.", code: "numbers_require_plan", limit: ent.maxNumbers });
   if (n >= MAX_NUMBERS()) return res.status(400).json({ error: "number_limit", detail: `You can link up to ${MAX_NUMBERS()} WhatsApp numbers.` });
   const row = { id: newId(), organization_id: orgId, provider: provider.name, status: "PENDING_QR", label: String(req.body?.label || "").trim().slice(0, 40) || null };
   await conns().insert(row);
