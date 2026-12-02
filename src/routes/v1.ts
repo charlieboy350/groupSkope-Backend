@@ -57,7 +57,7 @@ v1Router.get("/messages", async (req: AuthRequest, res) => {
 /** Send a text message to a group. Body: { groupId, text }. The group must be selected in groupSkope. */
 v1Router.post("/messages", requireCanSend, sendsLimit, async (req: AuthRequest, res) => {
   try {
-    const { message, group, created } = await sendGroupMessage(req.user!.organizationId, String(req.body?.groupId || ""), req.body?.text ?? req.body?.body, { source: "api" });
+    const { message, group, created } = await sendGroupMessage(req.user!.organizationId, String(req.body?.groupId || ""), req.body?.text ?? req.body?.body, { source: "api", userId: null });
     res.status(created ? 201 : 200).json(publicMessage(message, group));
   } catch (e: any) {
     if (e instanceof SendError) return res.status(e.status).json({ error: e.message, code: e.code });

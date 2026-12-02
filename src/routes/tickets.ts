@@ -54,7 +54,9 @@ ticketsRouter.patch("/:id", async (req: AuthRequest, res) => {
   const own = await db("tickets").where({ id: req.params.id, organization_id: orgId }).first();
   if (!own) return res.status(404).json({ error: "Ticket not found." });
   const patch: any = { updated_at: new Date() };
-  if (b.status !== undefined) { if (!STATUSES.includes(b.status)) return bad(res, "Status must be OPEN, IN_PROGRESS, RESOLVED or CLOSED."); patch.status = b.status; }
+  if (b.status !== undefined) { if (!STATUSES.includes(b.status)) return bad(res, "Status must be OPEN, IN_PROGRESS, RESOLVED or CLOSED."); patch.status = b.status;
+    const done = (st: string) => st === "RESOLVED" || st === "CLOSED"; // reports: time to resolve
+    if (done(b.status) && !own.resolved_at) patch.resolved_at = new Date(); else if (!done(b.status)) patch.resolved_at = null; }
   if (b.priority !== undefined) { if (!PRIORITIES.includes(b.priority)) return bad(res, "Priority must be LOW, MEDIUM, HIGH or URGENT."); patch.priority = b.priority; }
   if (b.title !== undefined) { const t = String(b.title).trim(); if (!t) return bad(res, "The title can't be empty."); patch.title = t.slice(0, 255); }
   if ("assigneeId" in b) { const a = await ownAssignee(orgId, b.assigneeId); if (a === undefined) return bad(res, "Assign the ticket to someone on your team."); patch.assignee_id = a; }

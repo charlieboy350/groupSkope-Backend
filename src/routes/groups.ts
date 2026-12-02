@@ -3,6 +3,7 @@ import { getEntitlements, groupLimitBlock } from "../services/access";
 import { getWhatsAppProvider } from "../services/whatsapp";
 import { parsePhones } from "../services/whatsapp/groupUtils";
 import { emitEvent } from "../services/webhooks";
+import { syncGroupMembers } from "../services/contacts";
 import type { GroupInfo, GroupSetting, ParticipantAction } from "../services/whatsapp/types";
 export const groupsRouter = Router(); groupsRouter.use(requireAuth);
 // Normalise snake_case rows to the DTO the web app uses.
@@ -56,8 +57,10 @@ async function findGroup(orgId: string, id: string) {
     .select("wa_groups.*", "c.status as number_status").first();
 }
 /** Keep our copy of the name / member count in step with WhatsApp. */
-const syncRow = (id: string, info: GroupInfo) =>
-  db("wa_groups").where({ id }).update({ name: info.name, description: info.description, participant_count: info.members.length, updated_at: new Date() });
+const syncRow = async (id: string, info: GroupInfo) => {
+  const g = await db("wa_groups").where({ id }).update({ name: info.name, description: info.description, participant_count: info.members.length, updated_at: new Date() }).returning("organization_id");
+  const orgId = (g[0] as any)?.organization_id; if (orgId) await syncGroupMembers(orgId, id, info.members).catch(() => {}); // keep the contacts directory current
+};
 /** Express 4 doesn't catch async errors: every handler goes through this. */
 const wrap = (fn: (req: AuthRequest, res: Response, g: any) => Promise<any>) => async (req: AuthRequest, res: Response) => {
   const g = await findGroup(req.user!.organizationId, req.params.id).catch(() => null);
@@ -96,6 +99,7 @@ groupsRouter.post("/", canManage, requireCanSend, async (req: AuthRequest, res) 
       description: description || null, participant_count: info.members.length, selected: selectable })
       .onConflict(["connection_id", "wa_group_id"]).merge({ name: info.name, participant_count: info.members.length, left_at: null, updated_at: new Date() });
     const row = await db("wa_groups").where({ connection_id: conn.id, wa_group_id: info.waGroupId }).first();
+    await syncGroupMembers(orgId, row.id, info.members).catch(() => {});
     let inviteLink: string | null = null;
     if (results.some(r => !r.ok)) inviteLink = await wa.getInviteLink(orgId, conn.id, info.waGroupId).catch(() => null); // for people who couldn't be added
     emitEvent(orgId, "group.created", { group: { id: row.id, name: row.name, waGroupId: row.wa_group_id, numberId: conn.id, participantCount: row.participant_count },

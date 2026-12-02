@@ -21,6 +21,7 @@ import { toWaJid, phoneDigits, participantReason, sleep as gsleep } from "./grou
 import { db, newId } from "../../lib/db";
 import { emitEvent } from "../webhooks";
 import { publicMessage } from "../publicDTO";
+import { recordSender, syncGroupMembers } from "../contacts";
 
 /** Baileys' WebSocket ignores env proxies — build an agent when a proxy is configured (dev sandboxes, corporate egress).
  *  Typed require: https-proxy-agent v9 ships ESM-style types that this project's legacy moduleResolution can't resolve. */
@@ -237,6 +238,7 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
           const m: any = await sock.groupMetadata(jid);
           await db("wa_groups").where({ id: row.id }).update({ name: m.subject || row.name, description: m.desc || null,
             participant_count: (m.participants || []).length, left_at: null, updated_at: new Date() });
+          await syncGroupMembers(s.orgId, row.id, this.toInfo(sock, m).members).catch(() => {});
         } catch { // no longer a member (removed from the group): hide it, keep its history
           await db("wa_groups").where({ id: row.id }).update({ left_at: new Date(), selected: false, updated_at: new Date() });
         }
@@ -309,7 +311,11 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
       wa_message_id: waMessageId, is_group: true, created_at: createdAt, updated_at: createdAt,
       ...mediaColumns(msg, content),
     };
+    // Directory: the sender becomes a contact (and a member of this group).
+    if (!fromMe) (row as any).contact_id = await recordSender(orgId, group.id, row.sender_wa_id, row.sender_name, createdAt).catch(() => null);
     await db("messages").insert(row);
+    // A reply sent from the phone answers flagged messages in this group, like a reply from groupSkope does.
+    if (fromMe && live) await db("messages").where({ organization_id: orgId, group_id: group.id }).whereNotNull("flagged_at").where("created_at", "<=", createdAt).update({ flagged_at: null, flagged_by_id: null });
     // Webhooks: live messages in groups the workspace manages (not the history backfill after linking).
     if (live && group.selected) emitEvent(orgId, fromMe ? "message.sent" : "message.received",
       { message: publicMessage(row, group), ...(fromMe ? { source: "phone" } : {}) });

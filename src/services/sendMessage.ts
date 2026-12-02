@@ -8,7 +8,7 @@ export { publicMessage };
 export class SendError extends Error { constructor(public status: number, public code: string, message: string) { super(message); } }
 
 /** Send a text message to one of the workspace's selected groups and record it. Used by the inbox and the public API. */
-export async function sendGroupMessage(orgId: string, groupId: string, rawBody: string, opts: { source?: "app" | "api" } = {}) {
+export async function sendGroupMessage(orgId: string, groupId: string, rawBody: string, opts: { source?: "app" | "api"; userId?: string | null } = {}) {
   const body = String(rawBody || "").trim();
   if (!body) throw new SendError(400, "empty_message", "The message is empty.");
   if (body.length > 4096) throw new SendError(400, "message_too_long", "Messages can be up to 4096 characters.");
@@ -24,8 +24,10 @@ export async function sendGroupMessage(orgId: string, groupId: string, rawBody: 
   // Outbound messages speak for the business: label them with the company name from registration.
   const org = await db("organizations").where({ id: orgId }).first();
   const m = { id: newId(), organization_id: orgId, group_id: group.id, body, direction: "OUTBOUND", is_group: true,
-    sender_name: org?.name || "Business", wa_message_id: waMessageId || null };
+    sender_name: org?.name || "Business", wa_message_id: waMessageId || null, sent_by_id: opts.userId || null };
   await db("messages").insert(m);
+  // Replying answers the group's flagged messages ("needs reply").
+  await db("messages").where({ organization_id: orgId, group_id: group.id }).whereNotNull("flagged_at").update({ flagged_at: null, flagged_by_id: null });
   const row = await db("messages").where({ id: m.id }).first();
   emitEvent(orgId, "message.sent", { message: publicMessage(row, group), source: opts.source || "app" });
   return { message: row, group, created: true };

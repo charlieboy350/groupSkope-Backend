@@ -8,26 +8,44 @@ messagesRouter.get("/", async (req: AuthRequest, res) => {
   if (req.query.groupId) q = q.where({ "messages.group_id": String(req.query.groupId) });
   if (req.query.connectionId) q = q.where({ "wa_groups.connection_id": String(req.query.connectionId) }); // one number's chats
   const rows = await q.leftJoin("wa_groups", "messages.group_id", "wa_groups.id")
-    .select("messages.*", "wa_groups.name as group_name", "wa_groups.id as g_id", "wa_groups.connection_id as g_conn");
+    .leftJoin("users as sb", function () { this.on("messages.sent_by_id", "sb.id").andOn("sb.organization_id", "messages.organization_id"); })
+    .select("messages.*", "wa_groups.name as group_name", "wa_groups.id as g_id", "wa_groups.connection_id as g_conn", "sb.name as sent_by_name");
   res.json(rows.map(({ media_meta, media_path, ...m }: any) => ({ ...m, groupId: m.group_id, createdAt: m.created_at, senderName: m.sender_name,
     media: m.media_type ? { type: m.media_type, mime: m.media_mime, name: m.media_name, seconds: m.media_seconds, available: !!media_meta || !!media_path } : null,
     transcript: m.transcript_status ? { status: m.transcript_status, text: m.transcript, error: m.transcript_error } : null,
     aiSuggestion: m.ai_suggestion || null,
+    flaggedAt: m.flagged_at || null, sentBy: m.sent_by_id ? { id: m.sent_by_id, name: m.sent_by_name || null } : null, contactId: m.contact_id || null,
     group: m.g_id ? { id: m.g_id, name: m.group_name, connectionId: m.g_conn } : null })));
 });
-messagesRouter.post("/", async (req: AuthRequest, res) => { // simulate inbound webhook / manual note
-  const m = { id: newId(), organization_id: req.user!.organizationId, group_id: req.body.groupId || null, body: req.body.body,
-    sender_name: req.body.senderName || null, sender_wa_id: req.body.senderWaId || null, direction: req.body.direction || "INBOUND", is_group: !!req.body.groupId };
-  await db("messages").insert(m); evaluateMessage(req.user!.organizationId, m.id).catch(() => {});
+messagesRouter.post("/", async (req: AuthRequest, res) => { // record a message by hand (testing / imports) — not sent to WhatsApp
+  const orgId = req.user!.organizationId; const body = String(req.body?.body ?? "").trim();
+  if (!body) return res.status(400).json({ error: "empty_message" });
+  const direction = String(req.body?.direction || "INBOUND").toUpperCase();
+  if (!["INBOUND", "OUTBOUND"].includes(direction)) return res.status(400).json({ error: "invalid_direction" });
+  let groupId: string | null = null;
+  if (req.body?.groupId) { // only one of this workspace's own groups
+    const g = await db("wa_groups").where({ id: String(req.body.groupId), organization_id: orgId }).first();
+    if (!g) return res.status(404).json({ error: "group_not_found" });
+    groupId = g.id;
+  }
+  const m = { id: newId(), organization_id: orgId, group_id: groupId, body: body.slice(0, 10000),
+    sender_name: req.body?.senderName ? String(req.body.senderName).slice(0, 120) : null, sender_wa_id: req.body?.senderWaId ? String(req.body.senderWaId).slice(0, 120) : null,
+    direction, is_group: !!groupId };
+  await db("messages").insert(m); evaluateMessage(orgId, m.id).catch(() => {});
   res.status(201).json(m);
 });
-messagesRouter.patch("/:id/assign", async (req: AuthRequest, res) => { await db("messages").where({ id: req.params.id, organization_id: req.user!.organizationId }).update({ assigned_to_id: req.body.assigneeId || null }); res.json(await db("messages").where({ id: req.params.id, organization_id: req.user!.organizationId }).first()); });
+messagesRouter.patch("/:id/assign", async (req: AuthRequest, res) => {
+  const orgId = req.user!.organizationId; const a = req.body?.assigneeId || null;
+  if (a && !(await db("users").where({ id: String(a), organization_id: orgId }).first())) return res.status(400).json({ error: "Assign to someone on your team." });
+  await db("messages").where({ id: req.params.id, organization_id: orgId }).update({ assigned_to_id: a });
+  res.json(await db("messages").where({ id: req.params.id, organization_id: orgId }).first());
+});
 messagesRouter.patch("/:id/labels", async (req: AuthRequest, res) => { await db("messages").where({ id: req.params.id, organization_id: req.user!.organizationId }).update({ labels: req.body.labels || [] }); res.json(await db("messages").where({ id: req.params.id, organization_id: req.user!.organizationId }).first()); });
 /** Reply into a selected group from the inbox: sends through the WhatsApp provider, then records the OUTBOUND message. */
 messagesRouter.post("/send", requireCanSend, async (req: AuthRequest, res) => {
   const orgId = req.user!.organizationId;
   try {
-    const { message: m, group } = await sendGroupMessage(orgId, String(req.body?.groupId || ""), req.body?.body);
+    const { message: m, group } = await sendGroupMessage(orgId, String(req.body?.groupId || ""), req.body?.body, { source: "app", userId: req.user!.id });
     // Sent from an AI suggestion → clear it so the inbox stops showing the draft.
     if (req.body?.suggestionFor) await db("messages").where({ id: String(req.body.suggestionFor), organization_id: orgId }).update({ ai_suggestion: null });
     res.status(201).json({ ...m, groupId: m.group_id, senderName: m.sender_name, createdAt: m.created_at, group: { id: group.id, name: group.name } });
