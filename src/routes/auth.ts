@@ -41,7 +41,13 @@ authRouter.post("/register", async (req, res) => {
   if (!EMAIL_RE.test(String(email).trim())) return res.status(400).json({ error: "enter a valid email" });
   if (isDisposableEmail(email)) return res.status(400).json({ error: DISPOSABLE_MSG, code: "disposable_email" });
   if (!(await domainAcceptsMail(email))) return res.status(400).json({ error: NO_MAIL_MSG, code: "email_domain_no_mail" });
-  if (await db("users").whereRaw("lower(email) = lower(?)", [String(email).trim()]).first()) return res.status(409).json({ error: "email already registered" });
+  const existing = await db("users").whereRaw("lower(email) = lower(?)", [String(email).trim()]).first();
+  if (existing) {
+    // An account nobody ever confirmed (e.g. someone typed this address by mistake) doesn't block the real owner:
+    // signing up again replaces it — but only a lone, unconfirmed owner with no linked WhatsApp number.
+    if (!(await replaceableSignup(existing))) return res.status(409).json({ error: "email already registered" });
+    await db("organizations").where({ id: existing.organization_id }).del(); // cascades to the empty workspace
+  }
   const orgId = newId();
   await db.transaction(async trx => {
     // Test companies (sign-ups from PADDLE_SANDBOX_EMAIL_DOMAINS) pay through Paddle sandbox.
@@ -53,8 +59,14 @@ authRouter.post("/register", async (req, res) => {
       terms_accepted_at: new Date(), terms_version: TERMS_VERSION });
   });
   const user = await db("users").where({ email }).first();
-  sendSafe({ to: user.email, ...welcomeEmail(user.name) }); // fire-and-forget: never blocks sign-up
-  if (!isSuperAdminEmail(user.email)) sendVerificationSafe(user.id); else await markVerified(user.id);
+  // No session until the email is confirmed: a mistyped address can never be logged into.
+  if (!isSuperAdminEmail(user.email)) {
+    try { await sendVerification(user.id); }
+    catch (e) { console.error("[email] verification failed:", (e as Error).message); }
+    return res.status(201).json({ verificationRequired: true, email: user.email });
+  }
+  await markVerified(user.id);
+  sendSafe({ to: user.email, ...welcomeEmail(user.name) });
   const payload = await pubWithOnboarding(user);
   res.status(201).json({ token: signToken(pub(user)), user: payload, onboardingCompleted: payload.onboardingCompleted, whatsappConnected: payload.whatsappConnected, selectedGroups: payload.selectedGroups });
 });
@@ -63,9 +75,22 @@ authRouter.post("/login", async (req, res) => {
   if (!user || !(await bcrypt.compare(req.body?.password || "", user.password_hash))) return res.status(401).json({ error: "Email or password is incorrect." });
   await promoteIfAllowlisted(user);
   if (!isSuperAdmin(user) && await orgSuspended(user.organization_id)) return res.status(403).json({ error: SUSPENDED_MSG, code: "account_suspended" });
+  if (!user.email_verified_at && !isSuperAdmin(user))
+    return res.status(403).json({ error: "Confirm your email to log in — open the link we sent you.", code: "email_not_verified", email: user.email });
   const payload = await pubWithOnboarding(user);
   res.json({ token: signToken(pub(user)), user: payload, onboardingCompleted: payload.onboardingCompleted, whatsappConnected: payload.whatsappConnected, selectedGroups: payload.selectedGroups });
 });
+
+/** Can a new sign-up take over this address? Only if nobody ever confirmed it and its workspace is empty. */
+async function replaceableSignup(u: any): Promise<boolean> {
+  if (u.email_verified_at || isSuperAdmin(u) || u.role !== "OWNER") return false;
+  const [users, linked, paid] = await Promise.all([
+    db("users").where({ organization_id: u.organization_id }).count<{ c: string }[]>("id as c"),
+    db("whatsapp_connections").where({ organization_id: u.organization_id }).whereNotNull("phone_number").first("id"),
+    db("subscriptions").where({ organization_id: u.organization_id }).whereNotNull("paddle_subscription_id").first("id"),
+  ]);
+  return Number(users[0].c) === 1 && !linked && !paid;
+}
 authRouter.get("/me", requireAuth, async (req: AuthRequest, res) => {
   const user = await db("users").where({ id: req.user!.id }).first();
   if (!user) return res.json({ user: { ...req.user, isSuperAdmin: isSuperAdmin(req.user) } });
@@ -190,8 +215,25 @@ authRouter.post("/accept-invite", async (req, res) => {
 /** The link from the email. Works signed in or out; signed-in tabs pick it up on the next /me. */
 authRouter.post("/verify-email", async (req, res) => {
   const u = await confirmVerification(String(req.body?.token || "").trim());
-  if (!u) return res.status(400).json({ error: "This link is invalid or has expired. Sign in and resend it from the banner at the top.", code: "verify_link_invalid" });
-  res.json({ ok: true, email: u.email });
+  if (!u) return res.status(400).json({ error: "This link is invalid, already used or expired. Log in with your email and password to get a new one.", code: "verify_link_invalid" });
+  // The link reached their inbox: welcome them and open the app (single-use link, like a password reset).
+  const user = await db("users").where({ id: u.id }).first();
+  if (await orgSuspended(user.organization_id)) return res.json({ ok: true, email: user.email });
+  if (!u.welcomed) sendSafe({ to: user.email, ...welcomeEmail(user.name) });
+  const payload = await pubWithOnboarding(user);
+  res.json({ ok: true, email: user.email, token: signToken(pub(user)), user: payload, onboardingCompleted: payload.onboardingCompleted });
+});
+
+/** Not logged in yet (unconfirmed): resend the link — needs the email and password, so strangers can't spam an inbox. */
+authRouter.post("/resend-verification-login", async (req, res) => {
+  const user = await db("users").whereRaw("lower(email) = lower(?)", [String(req.body?.email || "").trim()]).first();
+  if (!user || !(await bcrypt.compare(String(req.body?.password || ""), user.password_hash))) return res.status(401).json({ error: "Email or password is incorrect." });
+  if (user.email_verified_at) return res.json({ ok: true, alreadyVerified: true });
+  const wait = user.email_verify_sent_at ? RESEND_GAP_MS - (Date.now() - +new Date(user.email_verify_sent_at)) : 0;
+  if (wait > 0) return res.status(429).json({ error: `Please wait ${Math.ceil(wait / 1000)} seconds before sending another link.`, retryAfter: Math.ceil(wait / 1000) });
+  try { await sendVerification(user.id); }
+  catch (e) { console.error("[email] verification failed:", (e as Error).message); return res.status(502).json({ error: "Couldn't send the email right now — try again in a minute." }); }
+  res.json({ ok: true, email: user.email });
 });
 /** Send the link again (at most once a minute). */
 authRouter.post("/resend-verification", requireAuth, async (req: AuthRequest, res) => {

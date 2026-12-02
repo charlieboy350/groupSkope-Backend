@@ -29,7 +29,8 @@ export async function confirmVerification(token: string) {
   if (!u) return null;
   if (!u.email_verify_sent_at || Date.now() - +new Date(u.email_verify_sent_at) > LINK_DAYS * 86400_000) return null;
   await db("users").where({ id: u.id }).update({ email_verified_at: new Date(), email_verify_token_hash: null, updated_at: new Date() });
-  return { ...u, email_verified_at: new Date() };
+  // A changed email (account older than a day) has had its welcome already.
+  return { ...u, email_verified_at: new Date(), welcomed: Date.now() - +new Date(u.created_at) > 86400_000 };
 }
 
 /** Mark verified without a link (the user proved they own the inbox some other way). */
