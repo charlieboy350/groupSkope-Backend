@@ -48,7 +48,8 @@ teamRouter.post("/", async (req: AuthRequest, res) => {
   if (ent.state === "past_due") return res.status(409).json({ error: "Your last payment failed — update your card before adding users." });
   if (ent.maxUsers !== null && await seatCount(o) >= ent.maxUsers)
     return res.status(402).json({ error: "team_requires_plan", limit: ent.maxUsers ?? TRIAL_MAX_USERS, detail: "The free trial is for one user. Choose a plan to add your team — billed per user per month." });
-  if (await db("users").whereRaw("lower(email) = ?", [email]).first()) return res.status(409).json({ error: "That email already has a groupSkope account." });
+  // Unique per workspace: the same person can also be on another company's team.
+  if (await db("users").whereRaw("lower(email) = ?", [email]).where({ organization_id: o }).first()) return res.status(409).json({ error: "That person is already on your team." });
   const id = newId();
   await db("users").insert({ id, organization_id: o, name, email, role, password_hash: await bcrypt.hash(crypto.randomBytes(24).toString("hex"), 10) });
   // Bill the new seat now; if Paddle refuses, undo so nobody gets a free seat.

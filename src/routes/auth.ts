@@ -8,6 +8,23 @@ import { sendVerification, sendVerificationSafe, confirmVerification, markVerifi
 import { db, newId } from "../lib/db"; import { getEntitlements } from "../services/access"; import { signToken, requireAuth, isSuperAdmin, isSuperAdminEmail, AuthRequest, orgSuspended, SUSPENDED_MSG } from "../middleware/auth";
 export const authRouter = Router();
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+/** An email is unique per workspace, so one address can have an account in several workspaces. */
+const accountsFor = (email: unknown) => db("users").whereRaw("lower(email) = lower(?)", [String(email || "").trim()]).orderBy("created_at", "asc");
+/** The accounts whose password matches; `organizationId` narrows to the workspace picked at login. */
+async function matchingAccounts(email: unknown, password: unknown, organizationId?: unknown) {
+  const out: any[] = [];
+  for (const u of await accountsFor(email)) {
+    if (organizationId && u.organization_id !== organizationId) continue;
+    if (await bcrypt.compare(String(password || ""), u.password_hash)) out.push(u);
+  }
+  return out;
+}
+/** Workspace choices shown at login when one email + password opens more than one. */
+const workspaceChoices = async (users: any[]) => {
+  const orgs = await db("organizations").whereIn("id", users.map(u => u.organization_id)).select("id", "name");
+  const name = new Map(orgs.map((o: any) => [o.id, o.name]));
+  return users.map(u => ({ organizationId: u.organization_id, name: name.get(u.organization_id) || "Workspace", role: u.role }));
+};
 /** Public user payload — never includes password_hash. Allowlisted emails are promoted to PLATFORM_ADMIN. */
 const pub = (u: any) => { const sa = isSuperAdmin(u); return { id: u.id, email: u.email, name: u.name, role: sa ? "PLATFORM_ADMIN" : u.role, organizationId: u.organization_id, isSuperAdmin: sa }; };
 /** Profile fields for /me (kept out of the JWT — the avatar can be a few KB). */
@@ -28,7 +45,8 @@ export const onboardingState = async (organizationId: string) => {
   return { whatsappConnected, selectedGroups, onboardingCompleted: whatsappConnected && selectedGroups >= 1 };
 };
 /** User payload enriched with onboarding state (fields live both on `user` and at response top level). */
-const pubWithOnboarding = async (u: any) => ({ ...pub(u), ...profile(u), ...(await onboardingState(u.organization_id)), entitlements: await getEntitlements(u.organization_id), trialBlocked: await trialBlock(u.organization_id) });
+const pubWithOnboarding = async (u: any) => ({ ...pub(u), ...profile(u), ...(await onboardingState(u.organization_id)), entitlements: await getEntitlements(u.organization_id), trialBlocked: await trialBlock(u.organization_id),
+  organizationName: (await db("organizations").where({ id: u.organization_id }).first("name"))?.name || null });
 /** Persist the PLATFORM_ADMIN promotion so the role is visible in the DB / admin user list. */
 const promoteIfAllowlisted = async (u: any) => {
   if (u && u.role !== "PLATFORM_ADMIN" && isSuperAdminEmail(u.email)) { await db("users").where({ id: u.id }).update({ role: "PLATFORM_ADMIN" }); u.role = "PLATFORM_ADMIN"; }
@@ -41,13 +59,14 @@ authRouter.post("/register", async (req, res) => {
   if (!EMAIL_RE.test(String(email).trim())) return res.status(400).json({ error: "enter a valid email" });
   if (isDisposableEmail(email)) return res.status(400).json({ error: DISPOSABLE_MSG, code: "disposable_email" });
   if (!(await domainAcceptsMail(email))) return res.status(400).json({ error: NO_MAIL_MSG, code: "email_domain_no_mail" });
-  const existing = await db("users").whereRaw("lower(email) = lower(?)", [String(email).trim()]).first();
-  if (existing) {
+  const existing = await accountsFor(email);
+  if (existing.length) {
     // An account nobody ever confirmed (e.g. someone typed this address by mistake) doesn't block the real owner:
     // signing up again replaces it — but only a lone, unconfirmed owner with no linked WhatsApp number.
-    if (!(await replaceableSignup(existing))) return res.status(409).json({ error: "email already registered" });
-    await db("organizations").where({ id: existing.organization_id }).del(); // cascades to the empty workspace
+    for (const u of existing) if (!(await replaceableSignup(u))) return res.status(409).json({ error: "This email already has a GroupSkope account — log in instead.", code: "email_registered" });
+    for (const u of existing) await db("organizations").where({ id: u.organization_id }).del(); // cascades to the empty workspace
   }
+  const userId = newId();
   const orgId = newId();
   await db.transaction(async trx => {
     // Test companies (sign-ups from PADDLE_SANDBOX_EMAIL_DOMAINS) pay through Paddle sandbox.
@@ -55,10 +74,10 @@ authRouter.post("/register", async (req, res) => {
     await trx("subscriptions").insert({ id: newId(), organization_id: orgId, plan_id: planId === "pro_40" ? "pro_40" : "core_29",
       current_period_end: new Date(Date.now() + 14 * 86400_000) }); // 14-day trial
     await trx("ai_configs").insert({ id: newId(), organization_id: orgId });
-    await trx("users").insert({ id: newId(), organization_id: orgId, name, email, role: isSuperAdminEmail(email) ? "PLATFORM_ADMIN" : "OWNER", password_hash: await bcrypt.hash(password, 10),
+    await trx("users").insert({ id: userId, organization_id: orgId, name, email, role: isSuperAdminEmail(email) ? "PLATFORM_ADMIN" : "OWNER", password_hash: await bcrypt.hash(password, 10),
       terms_accepted_at: new Date(), terms_version: TERMS_VERSION });
   });
-  const user = await db("users").where({ email }).first();
+  const user = await db("users").where({ id: userId }).first();
   // No session until the email is confirmed: a mistyped address can never be logged into.
   if (!isSuperAdminEmail(user.email)) {
     try { await sendVerification(user.id); }
@@ -71,8 +90,11 @@ authRouter.post("/register", async (req, res) => {
   res.status(201).json({ token: signToken(pub(user)), user: payload, onboardingCompleted: payload.onboardingCompleted, whatsappConnected: payload.whatsappConnected, selectedGroups: payload.selectedGroups });
 });
 authRouter.post("/login", async (req, res) => {
-  const user = await db("users").whereRaw("lower(email) = lower(?)", [String(req.body?.email || "").trim()]).first();
-  if (!user || !(await bcrypt.compare(req.body?.password || "", user.password_hash))) return res.status(401).json({ error: "Email or password is incorrect." });
+  const matches = await matchingAccounts(req.body?.email, req.body?.password, req.body?.organizationId);
+  if (!matches.length) return res.status(401).json({ error: "Email or password is incorrect." });
+  // Same person on several teams: ask which workspace, then the app logs in again with organizationId.
+  if (matches.length > 1) return res.json({ chooseWorkspace: true, workspaces: await workspaceChoices(matches) });
+  const user = matches[0];
   await promoteIfAllowlisted(user);
   if (!isSuperAdmin(user) && await orgSuspended(user.organization_id)) return res.status(403).json({ error: SUSPENDED_MSG, code: "account_suspended" });
   if (!user.email_verified_at && !isSuperAdmin(user))
@@ -117,7 +139,7 @@ authRouter.patch("/me", requireAuth, async (req: AuthRequest, res) => {
     if (!EMAIL_RE.test(e)) return res.status(400).json({ error: "enter a valid email" });
     if (isDisposableEmail(e)) return res.status(400).json({ error: DISPOSABLE_MSG, code: "disposable_email" });
     if (!(await domainAcceptsMail(e))) return res.status(400).json({ error: NO_MAIL_MSG, code: "email_domain_no_mail" });
-    if (await db("users").whereRaw("lower(email) = ?", [e]).whereNot({ id: req.user!.id }).first()) return res.status(409).json({ error: "that email is already in use" });
+    if (await db("users").whereRaw("lower(email) = ?", [e]).where({ organization_id: req.user!.organizationId }).whereNot({ id: req.user!.id }).first()) return res.status(409).json({ error: "Someone on your team already uses that email." });
     const cur = await db("users").where({ id: req.user!.id }).first("email");
     if (String(cur?.email || "").toLowerCase() !== e) { patch.email = e; patch.email_verified_at = null; patch.email_verify_token_hash = null; } // new address: confirm it again
   }
@@ -150,7 +172,7 @@ authRouter.post("/forgot-password", async (req, res) => {
   const email = String(req.body?.email || "").trim();
   const done = () => res.json({ ok: true, message: "If that email has an account, a reset link is on its way." });
   if (!email) return res.status(400).json({ error: "email required" });
-  const user = await db("users").whereRaw("lower(email) = lower(?)", [email]).first();
+  const user = (await accountsFor(email))[0]; // the reset covers every workspace this email is in
   if (!user) return done();
   // At most 3 links per hour per account.
   const recent = await db("password_resets").where({ user_id: user.id }).where("created_at", ">", new Date(Date.now() - 3600_000)).count<{ c: string }>("id as c").first();
@@ -168,8 +190,11 @@ authRouter.post("/reset-password", async (req, res) => {
   const row = token ? await db("password_resets").where({ token_hash: tokenHash(token), purpose: "reset" }).first() : null;
   if (!row || row.used_at || new Date(row.expires_at).getTime() < Date.now()) return res.status(400).json({ error: "This reset link is invalid or has expired — ask for a new one." });
   await db.transaction(async trx => {
-    await trx("users").where({ id: row.user_id }).update({ password_hash: await bcrypt.hash(password, 10), updated_at: new Date() });
-    await trx("users").where({ id: row.user_id }).whereNull("email_verified_at").update({ email_verified_at: new Date() }); // the link reached their inbox
+    // The link went to this inbox, so it sets the password on every account with this email (one per workspace).
+    const owner = await trx("users").where({ id: row.user_id }).first("email");
+    const same = trx("users").whereRaw("lower(email) = lower(?)", [owner?.email || ""]);
+    await same.clone().update({ password_hash: await bcrypt.hash(password, 10), updated_at: new Date() });
+    await same.clone().whereNull("email_verified_at").update({ email_verified_at: new Date() }); // the link reached their inbox
     // Burn this link and any other open ones for the account.
     await trx("password_resets").where({ user_id: row.user_id }).whereNull("used_at").update({ used_at: new Date() });
   });
@@ -226,9 +251,10 @@ authRouter.post("/verify-email", async (req, res) => {
 
 /** Not logged in yet (unconfirmed): resend the link — needs the email and password, so strangers can't spam an inbox. */
 authRouter.post("/resend-verification-login", async (req, res) => {
-  const user = await db("users").whereRaw("lower(email) = lower(?)", [String(req.body?.email || "").trim()]).first();
-  if (!user || !(await bcrypt.compare(String(req.body?.password || ""), user.password_hash))) return res.status(401).json({ error: "Email or password is incorrect." });
-  if (user.email_verified_at) return res.json({ ok: true, alreadyVerified: true });
+  const matches = await matchingAccounts(req.body?.email, req.body?.password, req.body?.organizationId);
+  if (!matches.length) return res.status(401).json({ error: "Email or password is incorrect." });
+  const user = matches.find(u => !u.email_verified_at);
+  if (!user) return res.json({ ok: true, alreadyVerified: true });
   const wait = user.email_verify_sent_at ? RESEND_GAP_MS - (Date.now() - +new Date(user.email_verify_sent_at)) : 0;
   if (wait > 0) return res.status(429).json({ error: `Please wait ${Math.ceil(wait / 1000)} seconds before sending another link.`, retryAfter: Math.ceil(wait / 1000) });
   try { await sendVerification(user.id); }

@@ -246,7 +246,7 @@ adminRouter.post("/orgs", async (req: AuthRequest, res) => {
   if (password && password.length < 8) return res.status(400).json({ error: "password must be at least 8 characters (or leave it empty — the invite lets them choose one)" });
   if (!password && !sendInvite) return res.status(400).json({ error: "set a password or send the invite email — otherwise they can't log in" });
   if (!Number.isFinite(trialDays) || trialDays < 0 || trialDays > 90) return res.status(400).json({ error: "trial days must be between 0 (no trial) and 90" });
-  if (await db("users").whereRaw("lower(email) = ?", [email]).first()) return res.status(409).json({ error: "that email already has an account" });
+  // A new company has no users yet, and emails are unique per workspace, so this email may also own or be on another team.
   const orgId = newId();
   await db.transaction(async trx => {
     await trx("organizations").insert({ id: orgId, name: companyName, paddle_sandbox: sandbox });
