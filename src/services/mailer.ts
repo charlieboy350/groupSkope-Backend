@@ -101,3 +101,14 @@ export function slaBreachEmail(o: { name: string; number: number; title: string;
     html: layout(`Ticket #${o.number} is overdue`, `<p>Hi ${esc(o.name)},</p><p><b>${esc(o.title)}</b> (${esc(o.priority.toLowerCase())} priority${o.group ? `, from ${esc(o.group)}` : ""}) was due <b>${esc(due)}</b> and is still open.</p>`, { label: "Open the ticket", url: o.url }),
     text: `Hi ${o.name},\n\nTicket #${o.number} "${o.title}" (${o.priority.toLowerCase()} priority${o.group ? `, from ${o.group}` : ""}) was due ${due} and is still open.\n\nOpen it: ${o.url}\n` };
 }
+
+export function verifyEmailEmail(name: string, url: string): Pick<Email, "subject" | "html" | "text"> {
+  return {
+    subject: "Confirm your email for GroupSkope",
+    html: layout("Confirm your email",
+      `<p style="margin:0 0 12px">Hi ${esc(name || "there")}, please confirm this is your email address. You'll need to before you can link a WhatsApp number.</p>
+       <p style="margin:0 0 12px;color:#64748b;font-size:13px">The link works for 3 days. Didn't sign up? Ignore this email.</p>`,
+      { label: "Confirm my email", url }),
+    text: `Hi ${name || "there"},\n\nConfirm your email for GroupSkope (link valid for 3 days):\n${url}\n\nDidn't sign up? Ignore this email.\n`,
+  };
+}

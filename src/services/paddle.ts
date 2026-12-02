@@ -122,6 +122,11 @@ export async function handlePaddleEvent(evt: any): Promise<string> {
     };
     if (plan) patch.plan_id = plan;
     await db("subscriptions").where({ organization_id: orgId }).update(patch);
+    // Paying: this workspace's numbers no longer count as unpaid trials, and any early trial end is moot.
+    if (patch.paddle_subscription_id) {
+      await import("./trialGuard").then(m => m.markOrgPaid(orgId));
+      await db("organizations").where({ id: orgId }).update({ trial_blocked_at: null, trial_blocked_reason: null }).catch(() => {});
+    }
     const ev = (t: string, extra: Record<string, unknown> = {}) => db("billing_events").insert({ id: newId(), organization_id: orgId, type: t, external_id: id, ...extra });
     if (type === "subscription.created" || type === "subscription.activated") await ev("subscribed", { to_plan: plan, status: data.status });
     else if (type === "subscription.canceled") await ev("canceled", { from_plan: before?.plan_id });

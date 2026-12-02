@@ -9,6 +9,7 @@ import { clearSuspensionCache } from "../middleware/auth";
 import { getWhatsAppProvider } from "../services/whatsapp";
 import { sendOwnerInvite, inviteStatus } from "../services/invites";
 import crypto from "crypto";
+import { numberHistory } from "../services/trialGuard";
 /** Platform superadmin — ONLY for the product owner (SUPERADMIN_EMAILS allowlist / PLATFORM_ADMIN role).
  *  Cross-tenant views: companies with their users and WhatsApp numbers, plan mix, estimated MRR;
  *  plus support actions (wallet credit, Paddle sandbox switch).
@@ -129,6 +130,9 @@ adminRouter.get("/orgs/:id", async (req, res) => {
     numbers: numbers.map((n: any) => ({ ...n, groups: groupsByConn.get(n.id) || { total: 0, selected: 0 } })),
     usage: { messages: counts[0], campaigns: counts[1], tickets: counts[2] },
     walletUsd: usd(await balanceMicros(org.id)),
+    // One trial per WhatsApp number: whether this company's trial was ended early, and where its numbers were used before.
+    trialGuard: { exempt: !!org.trial_exempt, blockedAt: org.trial_blocked_at || null, blockedReason: org.trial_blocked_reason || null,
+      numbers: await numberHistory(org.id).catch(() => []) },
   });
 });
 
@@ -200,7 +204,34 @@ adminRouter.post("/orgs/:id/trial", async (req: AuthRequest, res) => {
   const from = Math.max(Date.now(), sub.current_period_end ? new Date(sub.current_period_end).getTime() : 0);
   const until = new Date(from + days * 86_400_000);
   await db("subscriptions").where({ id: sub.id }).update({ status: "trialing", current_period_end: until, cancel_at_period_end: false, updated_at: new Date() });
+  // Giving a trial back to a company whose trial was ended for reusing a number = let it keep its trial.
+  await db("organizations").where({ id: req.params.id }).whereNotNull("trial_blocked_at")
+    .update({ trial_exempt: true, trial_blocked_at: null, trial_blocked_reason: null, updated_at: new Date() });
   res.json({ ok: true, trialEndsAt: until.toISOString() });
+});
+
+/**
+ * Trial override: exempt = true lets this company keep a free trial even if its WhatsApp number already had one
+ * (e.g. a genuine new business on an old number). Pass restoreDays to also restart a trial that was ended early.
+ */
+adminRouter.post("/orgs/:id/trial-exempt", async (req: AuthRequest, res) => {
+  if (typeof req.body?.exempt !== "boolean") return res.status(400).json({ error: "exempt (true/false) required" });
+  const org = await db("organizations").where({ id: req.params.id }).first();
+  if (!org) return res.status(404).json({ error: "not_found" });
+  const patch: any = { trial_exempt: req.body.exempt, updated_at: new Date() };
+  let trialEndsAt: string | null = null;
+  if (req.body.exempt && org.trial_blocked_at) {
+    patch.trial_blocked_at = null; patch.trial_blocked_reason = null;
+    const days = Math.round(Number(req.body.restoreDays ?? 14));
+    const sub = await db("subscriptions").where({ organization_id: org.id }).first();
+    if (days > 0 && days <= 90 && sub && !sub.paddle_subscription_id && sub.status === "awaiting_payment") {
+      const until = new Date(Date.now() + days * 86_400_000);
+      await db("subscriptions").where({ id: sub.id }).update({ status: "trialing", current_period_end: until, updated_at: new Date() });
+      trialEndsAt = until.toISOString();
+    }
+  }
+  await db("organizations").where({ id: org.id }).update(patch);
+  res.json({ ok: true, exempt: req.body.exempt, trialEndsAt });
 });
 
 /** Create a customer by hand (a prospect, or a test company on Paddle sandbox) and email the owner an invite.

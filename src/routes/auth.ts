@@ -2,15 +2,23 @@ import { Router } from "express";
 import crypto from "crypto";
 import { isSandboxEmail } from "../services/paddle";
 import { TERMS_VERSION } from "../shared";
-import { sendEmail, sendSafe, welcomeEmail, resetPasswordEmail, appUrl } from "../services/mailer"; import bcrypt from "bcryptjs";
+import { sendEmail, sendSafe, welcomeEmail, resetPasswordEmail, appUrl } from "../services/mailer";
+import { isDisposableEmail, DISPOSABLE_MSG } from "../lib/disposableEmails";
+import { sendVerification, sendVerificationSafe, confirmVerification, markVerified, RESEND_GAP_MS } from "../services/emailVerification"; import bcrypt from "bcryptjs";
 import { db, newId } from "../lib/db"; import { getEntitlements } from "../services/access"; import { signToken, requireAuth, isSuperAdmin, isSuperAdminEmail, AuthRequest, orgSuspended, SUSPENDED_MSG } from "../middleware/auth";
 export const authRouter = Router();
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 /** Public user payload — never includes password_hash. Allowlisted emails are promoted to PLATFORM_ADMIN. */
 const pub = (u: any) => { const sa = isSuperAdmin(u); return { id: u.id, email: u.email, name: u.name, role: sa ? "PLATFORM_ADMIN" : u.role, organizationId: u.organization_id, isSuperAdmin: sa }; };
 /** Profile fields for /me (kept out of the JWT — the avatar can be a few KB). */
 const profile = (u: any) => ({ avatarUrl: u.avatar_url || null, phone: u.phone || null, jobTitle: u.job_title || null,
   /** Which Terms version this user accepted; the app asks again whenever TERMS_VERSION moves on. */
-  termsVersion: u.terms_version || null, needsTermsAcceptance: u.terms_version !== TERMS_VERSION });
+  termsVersion: u.terms_version || null, needsTermsAcceptance: u.terms_version !== TERMS_VERSION,
+  /** Must be true before a WhatsApp number can be linked (superadmins are never blocked). */
+  emailVerified: !!u.email_verified_at || isSuperAdmin(u) });
+/** Why this workspace's free trial was ended early (number already trialled elsewhere), if it was. */
+const trialBlock = async (orgId: string) => { const o = await db("organizations").where({ id: orgId }).first("trial_blocked_at", "trial_blocked_reason", "trial_exempt");
+  return o?.trial_blocked_at && !o.trial_exempt ? { at: o.trial_blocked_at, reason: o.trial_blocked_reason } : null; };
 /** Onboarding = org has a CONNECTED WhatsApp connection AND at least 1 selected group. Drives wizard vs dashboard routing. */
 export const onboardingState = async (organizationId: string) => {
   const conn = await db("whatsapp_connections").where({ organization_id: organizationId, status: "CONNECTED" }).first();
@@ -20,7 +28,7 @@ export const onboardingState = async (organizationId: string) => {
   return { whatsappConnected, selectedGroups, onboardingCompleted: whatsappConnected && selectedGroups >= 1 };
 };
 /** User payload enriched with onboarding state (fields live both on `user` and at response top level). */
-const pubWithOnboarding = async (u: any) => ({ ...pub(u), ...profile(u), ...(await onboardingState(u.organization_id)), entitlements: await getEntitlements(u.organization_id) });
+const pubWithOnboarding = async (u: any) => ({ ...pub(u), ...profile(u), ...(await onboardingState(u.organization_id)), entitlements: await getEntitlements(u.organization_id), trialBlocked: await trialBlock(u.organization_id) });
 /** Persist the PLATFORM_ADMIN promotion so the role is visible in the DB / admin user list. */
 const promoteIfAllowlisted = async (u: any) => {
   if (u && u.role !== "PLATFORM_ADMIN" && isSuperAdminEmail(u.email)) { await db("users").where({ id: u.id }).update({ role: "PLATFORM_ADMIN" }); u.role = "PLATFORM_ADMIN"; }
@@ -30,7 +38,9 @@ authRouter.post("/register", async (req, res) => {
   const { name, email, password, orgName, planId, acceptTerms } = req.body ?? {};
   if (!email || !password || !name) return res.status(400).json({ error: "name, email, password required" });
   if (acceptTerms !== true) return res.status(400).json({ error: "Please accept the Terms of Service and Privacy Policy to create an account." });
-  if (await db("users").where({ email }).first()) return res.status(409).json({ error: "email already registered" });
+  if (!EMAIL_RE.test(String(email).trim())) return res.status(400).json({ error: "enter a valid email" });
+  if (isDisposableEmail(email)) return res.status(400).json({ error: DISPOSABLE_MSG, code: "disposable_email" });
+  if (await db("users").whereRaw("lower(email) = lower(?)", [String(email).trim()]).first()) return res.status(409).json({ error: "email already registered" });
   const orgId = newId();
   await db.transaction(async trx => {
     // Test companies (sign-ups from PADDLE_SANDBOX_EMAIL_DOMAINS) pay through Paddle sandbox.
@@ -43,6 +53,7 @@ authRouter.post("/register", async (req, res) => {
   });
   const user = await db("users").where({ email }).first();
   sendSafe({ to: user.email, ...welcomeEmail(user.name) }); // fire-and-forget: never blocks sign-up
+  if (!isSuperAdminEmail(user.email)) sendVerificationSafe(user.id); else await markVerified(user.id);
   const payload = await pubWithOnboarding(user);
   res.status(201).json({ token: signToken(pub(user)), user: payload, onboardingCompleted: payload.onboardingCompleted, whatsappConnected: payload.whatsappConnected, selectedGroups: payload.selectedGroups });
 });
@@ -70,7 +81,6 @@ authRouter.post("/accept-terms", requireAuth, async (req: AuthRequest, res) => {
   res.json({ ok: true, termsVersion: TERMS_VERSION });
 });
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 /** Update your own profile. Returns a fresh token (email/name live in the JWT). */
 authRouter.patch("/me", requireAuth, async (req: AuthRequest, res) => {
   const { name, email, phone, jobTitle, avatarUrl } = req.body ?? {};
@@ -79,8 +89,10 @@ authRouter.patch("/me", requireAuth, async (req: AuthRequest, res) => {
   if (email !== undefined) {
     const e = String(email).trim().toLowerCase();
     if (!EMAIL_RE.test(e)) return res.status(400).json({ error: "enter a valid email" });
-    if (await db("users").where({ email: e }).whereNot({ id: req.user!.id }).first()) return res.status(409).json({ error: "that email is already in use" });
-    patch.email = e;
+    if (isDisposableEmail(e)) return res.status(400).json({ error: DISPOSABLE_MSG, code: "disposable_email" });
+    if (await db("users").whereRaw("lower(email) = ?", [e]).whereNot({ id: req.user!.id }).first()) return res.status(409).json({ error: "that email is already in use" });
+    const cur = await db("users").where({ id: req.user!.id }).first("email");
+    if (String(cur?.email || "").toLowerCase() !== e) { patch.email = e; patch.email_verified_at = null; patch.email_verify_token_hash = null; } // new address: confirm it again
   }
   if (phone !== undefined) patch.phone = String(phone).trim().slice(0, 40) || null;
   if (jobTitle !== undefined) patch.job_title = String(jobTitle).trim().slice(0, 80) || null;
@@ -91,6 +103,7 @@ authRouter.patch("/me", requireAuth, async (req: AuthRequest, res) => {
   }
   await db("users").where({ id: req.user!.id }).update(patch);
   const user = await db("users").where({ id: req.user!.id }).first();
+  if (patch.email) { if (isSuperAdmin(user)) await markVerified(user.id); else sendVerificationSafe(user.id); }
   res.json({ token: signToken(pub(user)), user: await pubWithOnboarding(user) });
 });
 authRouter.post("/change-password", requireAuth, async (req: AuthRequest, res) => {
@@ -129,6 +142,7 @@ authRouter.post("/reset-password", async (req, res) => {
   if (!row || row.used_at || new Date(row.expires_at).getTime() < Date.now()) return res.status(400).json({ error: "This reset link is invalid or has expired — ask for a new one." });
   await db.transaction(async trx => {
     await trx("users").where({ id: row.user_id }).update({ password_hash: await bcrypt.hash(password, 10), updated_at: new Date() });
+    await trx("users").where({ id: row.user_id }).whereNull("email_verified_at").update({ email_verified_at: new Date() }); // the link reached their inbox
     // Burn this link and any other open ones for the account.
     await trx("password_resets").where({ user_id: row.user_id }).whereNull("used_at").update({ used_at: new Date() });
   });
@@ -161,10 +175,30 @@ authRouter.post("/accept-invite", async (req, res) => {
   if (!row) return res.status(400).json({ error: INVITE_GONE });
   await db.transaction(async trx => {
     await trx("users").where({ id: row.user_id }).update({ password_hash: await bcrypt.hash(password, 10), updated_at: new Date(), terms_accepted_at: new Date(), terms_version: TERMS_VERSION });
+    await trx("users").where({ id: row.user_id }).whereNull("email_verified_at").update({ email_verified_at: new Date() }); // the invite reached their inbox
     await trx("password_resets").where({ user_id: row.user_id }).whereNull("used_at").update({ used_at: new Date() });
   });
   const user = await db("users").where({ id: row.user_id }).first();
   if (await orgSuspended(user.organization_id)) return res.status(403).json({ error: SUSPENDED_MSG, code: "account_suspended" });
   const payload = await pubWithOnboarding(user);
   res.json({ token: signToken(pub(user)), user: payload, onboardingCompleted: payload.onboardingCompleted });
+});
+
+// ── Email verification ──────────────────────────────────────────────────────
+/** The link from the email. Works signed in or out; signed-in tabs pick it up on the next /me. */
+authRouter.post("/verify-email", async (req, res) => {
+  const u = await confirmVerification(String(req.body?.token || "").trim());
+  if (!u) return res.status(400).json({ error: "This link is invalid or has expired. Sign in and resend it from the banner at the top.", code: "verify_link_invalid" });
+  res.json({ ok: true, email: u.email });
+});
+/** Send the link again (at most once a minute). */
+authRouter.post("/resend-verification", requireAuth, async (req: AuthRequest, res) => {
+  const u = await db("users").where({ id: req.user!.id }).first();
+  if (!u) return res.status(404).json({ error: "not_found" });
+  if (u.email_verified_at) return res.json({ ok: true, alreadyVerified: true });
+  const wait = u.email_verify_sent_at ? RESEND_GAP_MS - (Date.now() - +new Date(u.email_verify_sent_at)) : 0;
+  if (wait > 0) return res.status(429).json({ error: `Please wait ${Math.ceil(wait / 1000)} seconds before sending another link.`, retryAfter: Math.ceil(wait / 1000) });
+  try { await sendVerification(u.id); }
+  catch (e) { console.error("[email] verification failed:", (e as Error).message); return res.status(502).json({ error: "Couldn't send the email right now — try again in a minute." }); }
+  res.json({ ok: true, email: u.email });
 });

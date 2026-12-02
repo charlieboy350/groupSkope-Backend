@@ -222,6 +222,7 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
           s.status = "connected";
           s.qrDataUrl = null; s.qrIssuedAt = null;
           s.phoneNumber = formatPhone(sock.user?.id) || s.phoneNumber;
+          if (s.phoneNumber) import("../trialGuard").then(m => m.checkLinkedNumber(s.orgId, s.phoneNumber!)).catch(() => {}); // one trial per number
         }
         if (connection === "close") {
           s.socket = null;

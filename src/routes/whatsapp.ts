@@ -1,4 +1,12 @@
 import { clearDirectChatsCache } from "../services/whatsapp/BaileysProvider";
+import { checkLinkedNumber } from "../services/trialGuard";
+import { isVerified, EMAIL_NOT_VERIFIED } from "../services/emailVerification";
+import { isSuperAdmin } from "../middleware/auth";
+/** Linking a number needs a confirmed email (stops throwaway sign-ups from reaching a trial). Sends the 403 itself. */
+async function needsVerifiedEmail(req: AuthRequest, res: any): Promise<boolean> {
+  if (isSuperAdmin(req.user) || await isVerified(req.user!.id)) return false;
+  res.status(403).json({ error: EMAIL_NOT_VERIFIED, code: "email_not_verified" }); return true;
+}
 import { Router } from "express"; import { db, newId } from "../lib/db"; import { requireAuth, AuthRequest } from "../middleware/auth";
 import { getWhatsAppProvider } from "../services/whatsapp";
 
@@ -66,6 +74,7 @@ whatsappRouter.get("/numbers", async (req: AuthRequest, res) => {
 
 /** Add a number: reuses an unlinked pending row if there is one, so repeated "Add number" clicks don't pile up rows. */
 whatsappRouter.post("/numbers", async (req: AuthRequest, res) => {
+  if (await needsVerifiedEmail(req, res)) return;
   const orgId = req.user!.organizationId; const provider = getWhatsAppProvider();
   const pending = await conns().where({ organization_id: orgId, status: "PENDING_QR" }).whereNull("phone_number").orderBy("created_at", "desc").first();
   if (pending) return res.json({ number: await numberDTO(orgId, pending) });
@@ -104,6 +113,7 @@ whatsappRouter.delete("/numbers/:id", async (req: AuthRequest, res) => {
 });
 
 whatsappRouter.post("/numbers/:id/connect", async (req: AuthRequest, res) => {
+  if (await needsVerifiedEmail(req, res)) return;
   const orgId = req.user!.organizationId; const row = await findNumber(orgId, req.params.id);
   if (!row || row.status === "DISCONNECTED") return res.status(404).json({ error: "number_not_found" });
   const provider = getWhatsAppProvider();
@@ -134,6 +144,7 @@ async function syncGroups(orgId: string, connectionId: string) {
 }
 
 whatsappRouter.post("/numbers/:id/confirm-scan", async (req: AuthRequest, res) => {
+  if (await needsVerifiedEmail(req, res)) return;
   const orgId = req.user!.organizationId; const row = await findNumber(orgId, req.params.id);
   if (!row) return res.status(404).json({ error: "number_not_found" });
   const provider: any = getWhatsAppProvider();
@@ -153,13 +164,16 @@ whatsappRouter.post("/numbers/:id/confirm-scan", async (req: AuthRequest, res) =
     if (!row.label && d.label) await conns().where({ id: row.id }).update({ label: d.label });
   }
   await conns().where({ id: row.id }).update({ status: "CONNECTED", phone_number: phoneNumber, qr_payload: null, updated_at: new Date() });
+  // One free trial per WhatsApp number: a number that already trialled elsewhere (and never paid) ends this trial.
+  const trialEnded = await checkLinkedNumber(orgId, phoneNumber).catch(e => { console.error("[trial] check failed", e?.message || e); return null; });
   let groupsSynced = 0;
   try { groupsSynced = await syncGroups(orgId, row.id); } catch (e) { return providerError(res, e); }
   if (typeof provider.flushPendingHistory === "function") provider.flushPendingHistory(orgId, row.id).catch(() => {});
-  res.json({ number: await numberDTO(orgId, await findNumber(orgId, row.id)), connection: await findNumber(orgId, row.id), groupsSynced, mergedFrom: dupes.length });
+  res.json({ number: await numberDTO(orgId, await findNumber(orgId, row.id)), connection: await findNumber(orgId, row.id), groupsSynced, mergedFrom: dupes.length, trialEnded });
 });
 
 whatsappRouter.post("/numbers/:id/pairing-code", async (req: AuthRequest, res) => {
+  if (await needsVerifiedEmail(req, res)) return;
   const orgId = req.user!.organizationId; const row = await findNumber(orgId, req.params.id);
   if (!row) return res.status(404).json({ error: "number_not_found" });
   const provider: any = getWhatsAppProvider();

@@ -1,3 +1,4 @@
+import { isDisposableEmail, DISPOSABLE_MSG } from "../lib/disposableEmails";
 import { Router } from "express";
 import crypto from "crypto";
 import bcrypt from "bcryptjs";
@@ -36,6 +37,7 @@ teamRouter.post("/", async (req: AuthRequest, res) => {
   const name = String(req.body?.name || "").trim(); const email = String(req.body?.email || "").trim().toLowerCase();
   const role = ROLES.includes(req.body?.role) ? req.body.role : "AGENT";
   if (!name || !/^\S+@\S+\.\S+$/.test(email)) return res.status(400).json({ error: "Name and a valid email are required." });
+  if (isDisposableEmail(email)) return res.status(400).json({ error: DISPOSABLE_MSG, code: "disposable_email" });
   const ent = await getEntitlements(o);
   if (ent.state === "past_due") return res.status(409).json({ error: "Your last payment failed — update your card before adding users." });
   if (ent.maxUsers !== null && await seatCount(o) >= ent.maxUsers)
