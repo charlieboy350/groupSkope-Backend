@@ -8,6 +8,7 @@ import { getEntitlements } from "../services/access";
 import { seatCount, syncPaddleSeats } from "../services/seats";
 import { sendMemberInvite, inviteStatus } from "../services/invites";
 import { PLANS, PlanId, TRIAL_MAX_USERS } from "../shared";
+import { paddleEnabled, paddleEnvFor } from "../services/paddle";
 
 /** Team = the workspace's users. Each user is a paid seat (plans are per user per month); the free trial is owner-only. */
 export const teamRouter = Router();
@@ -27,6 +28,10 @@ teamRouter.get("/", async (req: AuthRequest, res) => {
     seats: users.length, seatPriceUsd: plan.priceUsd, planName: plan.name, monthlyUsd: users.length * plan.priceUsd,
     state: ent.state, maxUsers: ent.maxUsers, canManage: isOwner(req),
     paying: !!sub?.paddle_subscription_id && sub.status !== "canceled", renewsAt: sub?.current_period_end || null,
+    // Free trial (no plan chosen yet): the Team tab shows the plans instead of a price.
+    trialDaysLeft: ent.state === "trial" ? ent.daysLeft : null, trialEndsAt: ent.state === "trial" ? ent.periodEndsAt : null,
+    plans: Object.values(PLANS).map(p => ({ id: p.id, name: p.name, seatPriceUsd: p.priceUsd })),
+    paddleEnabled: paddleEnabled(await paddleEnvFor(o)),
   });
 });
 

@@ -112,6 +112,8 @@ billingRouter.post("/cancel", async (req: AuthRequest, res) => {
   const env = await paddleEnvFor(req.user!.organizationId);
   if (!canManage(req)) return res.status(403).json({ error: "only the account owner can cancel" });
   const s = await sub(req.user!.organizationId);
+  if (!s || ["trialing", "awaiting_payment"].includes(s.status) && !s.paddle_subscription_id)
+    return res.status(409).json({ error: "You're on the free trial — there's no paid plan to cancel. The trial simply ends; nothing is charged.", code: "no_paid_plan" });
   if (paddleEnabled(env) && s?.paddle_subscription_id) {
     try { await paddle(env, "POST", `/subscriptions/${s.paddle_subscription_id}/cancel`, { effective_from: "next_billing_period" }); return res.status(202).json({ pending: true }); }
     catch (e) { return paddleError(res, e); }
@@ -126,6 +128,7 @@ billingRouter.post("/resume", async (req: AuthRequest, res) => {
   const env = await paddleEnvFor(req.user!.organizationId);
   if (!canManage(req)) return res.status(403).json({ error: "only the account owner can resume" });
   const s = await sub(req.user!.organizationId);
+  if (!s || ["trialing", "awaiting_payment"].includes(s.status) && !s.paddle_subscription_id) return res.status(409).json({ error: "There's no paid plan to resume.", code: "no_paid_plan" });
   if (paddleEnabled(env) && s?.paddle_subscription_id) {
     try { await paddle(env, "PATCH", `/subscriptions/${s.paddle_subscription_id}`, { scheduled_change: null }); return res.status(202).json({ pending: true }); }
     catch (e) { return paddleError(res, e); }
