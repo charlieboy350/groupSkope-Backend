@@ -3,7 +3,7 @@ import { db } from "../lib/db";
 import { AuthRequest, requireCanSend } from "../middleware/auth";
 import { requireApiKey, rateLimit, LIMITS } from "../services/apiKeys";
 import { getEntitlements } from "../services/access";
-import { sendGroupMessage, publicMessage, SendError } from "../services/sendMessage";
+import { sendGroupMessage, publicMessage, SendError, readUpload, uploadedMedia } from "../services/sendMessage";
 import { groupsRouter } from "./groups";
 import { ticketsRouter } from "./tickets";
 
@@ -57,7 +57,19 @@ v1Router.get("/messages", async (req: AuthRequest, res) => {
 /** Send a text message to a group. Body: { groupId, text }. The group must be selected in groupSkope. */
 v1Router.post("/messages", requireCanSend, sendsLimit, async (req: AuthRequest, res) => {
   try {
-    const { message, group, created } = await sendGroupMessage(req.user!.organizationId, String(req.body?.groupId || ""), req.body?.text ?? req.body?.body, { source: "api", userId: null });
+    const { message, group, created } = await sendGroupMessage(req.user!.organizationId, String(req.body?.groupId || ""), req.body?.text ?? req.body?.body, { source: "api", userId: null, quotedId: req.body?.quotedMessageId || null });
+    res.status(created ? 201 : 200).json(publicMessage(message, group));
+  } catch (e: any) {
+    if (e instanceof SendError) return res.status(e.status).json({ error: e.message, code: e.code });
+    throw e;
+  }
+});
+
+/** Send a file: raw bytes as the body, Content-Type = the file's type, ?groupId=…&caption=…&name=…&quotedMessageId=… */
+v1Router.post("/messages/media", requireCanSend, sendsLimit, readUpload, async (req: AuthRequest, res) => {
+  try {
+    const { message, group, created } = await sendGroupMessage(req.user!.organizationId, String(req.query.groupId || ""), String(req.query.caption || ""),
+      { source: "api", userId: null, quotedId: req.query.quotedMessageId ? String(req.query.quotedMessageId) : null, media: uploadedMedia(req) });
     res.status(created ? 201 : 200).json(publicMessage(message, group));
   } catch (e: any) {
     if (e instanceof SendError) return res.status(e.status).json({ error: e.message, code: e.code });

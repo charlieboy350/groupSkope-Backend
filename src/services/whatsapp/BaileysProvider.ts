@@ -16,7 +16,7 @@ import makeWASocket, {
   type WAMessage,
 } from "@whiskeysockets/baileys";
 import type { Agent } from "https"; // Baileys' socket config types its proxy agent as https.Agent
-import { WhatsAppProvider, DiscoveredGroup, GroupInfo, GroupMember, GroupSetting, ParticipantAction, ParticipantResult } from "./types";
+import { WhatsAppProvider, SendExtra, DiscoveredGroup, GroupInfo, GroupMember, GroupSetting, ParticipantAction, ParticipantResult } from "./types";
 import { toWaJid, phoneDigits, participantReason, sleep as gsleep } from "./groupUtils";
 import { db, newId } from "../../lib/db";
 import { emitEvent } from "../webhooks";
@@ -112,6 +112,14 @@ function mediaColumns(msg: WAMessage, content: any) {
   // Keep only what downloadMediaMessage needs (key + message), serialized with Buffer support.
   const meta = JSON.stringify({ key: msg.key, message: msg.message, messageTimestamp: msg.messageTimestamp }, BufferJSON.replacer);
   return { media_type: info.type, media_mime: info.mime, media_name: info.name || null, media_seconds: info.seconds || null, media_meta: meta };
+}
+
+/** A reply sent from a phone quotes an earlier message: link it when we have that message. */
+async function quoteColumns(orgId: string, c: any): Promise<{ quoted_wa_id?: string; quoted_message_id?: string | null }> {
+  const inner: any = Object.values(c || {}).find((v: any) => v && typeof v === "object" && v.contextInfo?.stanzaId);
+  const waId = inner?.contextInfo?.stanzaId; if (!waId) return {};
+  const q = await db("messages").where({ organization_id: orgId, wa_message_id: waId }).first("id").catch(() => null);
+  return { quoted_wa_id: String(waId), quoted_message_id: q?.id || null };
 }
 
 /** Media descriptor for a normalized message (null for plain text). */
@@ -333,6 +341,7 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
       sender_wa_id: direct ? (group.peer_jid || jid) : ((msg.key as any).participant || (msg as any).participant || jid),
       wa_message_id: waMessageId, is_group: !direct, created_at: createdAt, updated_at: createdAt,
       ...mediaColumns(msg, content),
+      ...(await quoteColumns(orgId, content)),
     };
     // Directory: the sender becomes a contact (and a member of this group).
     if (!fromMe) (row as any).contact_id = await recordSender(orgId, group.id, row.sender_wa_id, row.sender_name, createdAt).catch(() => null);
@@ -509,10 +518,20 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
     }));
   }
 
-  async sendToGroup(orgId: string, connectionId: string, waGroupId: string, body: string): Promise<{ waMessageId: string }> {
+  async sendToGroup(orgId: string, connectionId: string, waGroupId: string, body: string, extra: SendExtra = {}): Promise<{ waMessageId: string }> {
     const s = await this.ensureSession(orgId, connectionId, 8000);
     if (s.status !== "connected" || !s.socket) throw new Error("not_connected_yet: this WhatsApp number is not connected — cannot send.");
-    const sent = await s.socket.sendMessage(waGroupId, { text: body });
+    // A quoted reply needs the quoted message's key; its text is what WhatsApp previews above the reply.
+    const q = extra.quoted;
+    const quoted: any = q ? { key: { remoteJid: waGroupId, id: q.waMessageId, fromMe: q.fromMe, ...(waGroupId.endsWith("@g.us") && q.participant ? { participant: q.participant } : {}) },
+      message: { conversation: q.body || "" } } : undefined;
+    const m = extra.media; const caption = body || undefined;
+    const content: any = !m ? { text: body }
+      : m.kind === "image" ? { image: m.data, mimetype: m.mime, caption }
+      : m.kind === "video" ? { video: m.data, mimetype: m.mime, caption }
+      : m.kind === "audio" ? { audio: m.data, mimetype: m.mime, ptt: false }
+      : { document: m.data, mimetype: m.mime, fileName: m.fileName || "file", caption };
+    const sent = await s.socket.sendMessage(waGroupId, content, quoted ? { quoted } : undefined);
     return { waMessageId: sent?.key?.id || "" };
   }
 

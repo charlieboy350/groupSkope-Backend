@@ -1,7 +1,7 @@
 import { openFile } from "../lib/storage";
 import { Router } from "express"; import { db, newId } from "../lib/db"; import { requireAuth, AuthRequest, requireCanSend } from "../middleware/auth";
 import { evaluateMessage } from "../services/automationEngine"; import { getWhatsAppProvider } from "../services/whatsapp"; import { transcribeMessage, transcriptionConfigured } from "../services/transcription"; import { canSpend } from "../services/wallet"; import { getEntitlements, featureBlock } from "../services/access";
-import { sendGroupMessage, SendError } from "../services/sendMessage";
+import { sendGroupMessage, SendError, readUpload, uploadedMedia } from "../services/sendMessage";
 export const messagesRouter = Router(); messagesRouter.use(requireAuth);
 messagesRouter.get("/", async (req: AuthRequest, res) => {
   let q = db("messages").where({ "messages.organization_id": req.user!.organizationId }).orderBy("messages.created_at", "desc").limit(200);
@@ -9,12 +9,15 @@ messagesRouter.get("/", async (req: AuthRequest, res) => {
   if (req.query.connectionId) q = q.where({ "wa_groups.connection_id": String(req.query.connectionId) }); // one number's chats
   const rows = await q.leftJoin("wa_groups", "messages.group_id", "wa_groups.id")
     .leftJoin("users as sb", function () { this.on("messages.sent_by_id", "sb.id").andOn("sb.organization_id", "messages.organization_id"); })
-    .select("messages.*", "wa_groups.name as group_name", "wa_groups.id as g_id", "wa_groups.connection_id as g_conn", "sb.name as sent_by_name");
+    .leftJoin("messages as qm", function () { this.on("messages.quoted_message_id", "qm.id").andOn("qm.organization_id", "messages.organization_id"); })
+    .select("qm.id as q_id", "qm.body as q_body", "qm.sender_name as q_sender", "qm.direction as q_dir", "qm.media_type as q_media", "messages.*", "wa_groups.name as group_name", "wa_groups.id as g_id", "wa_groups.connection_id as g_conn", "sb.name as sent_by_name");
   res.json(rows.map(({ media_meta, media_path, ...m }: any) => ({ ...m, groupId: m.group_id, createdAt: m.created_at, senderName: m.sender_name,
     media: m.media_type ? { type: m.media_type, mime: m.media_mime, name: m.media_name, seconds: m.media_seconds, available: !!media_meta || !!media_path } : null,
     transcript: m.transcript_status ? { status: m.transcript_status, text: m.transcript, error: m.transcript_error } : null,
     aiSuggestion: m.ai_suggestion || null,
     flaggedAt: m.flagged_at || null, sentBy: m.sent_by_id ? { id: m.sent_by_id, name: m.sent_by_name || null } : null, contactId: m.contact_id || null,
+    quoted: m.q_id ? { id: m.q_id, body: m.q_body, senderName: m.q_sender, direction: m.q_dir, mediaType: m.q_media || null }
+      : m.quoted_wa_id ? { id: null, body: null, senderName: null, direction: null, mediaType: null } : null, // quoted a message we don't have
     group: m.g_id ? { id: m.g_id, name: m.group_name, connectionId: m.g_conn } : null })));
 });
 messagesRouter.post("/", async (req: AuthRequest, res) => { // record a message by hand (testing / imports) — not sent to WhatsApp
@@ -45,12 +48,25 @@ messagesRouter.patch("/:id/labels", async (req: AuthRequest, res) => { await db(
 messagesRouter.post("/send", requireCanSend, async (req: AuthRequest, res) => {
   const orgId = req.user!.organizationId;
   try {
-    const { message: m, group } = await sendGroupMessage(orgId, String(req.body?.groupId || ""), req.body?.body, { source: "app", userId: req.user!.id });
+    const { message: m, group } = await sendGroupMessage(orgId, String(req.body?.groupId || ""), req.body?.body, { source: "app", userId: req.user!.id, quotedId: req.body?.quotedId || null });
     // Sent from an AI suggestion → clear it so the inbox stops showing the draft.
     if (req.body?.suggestionFor) await db("messages").where({ id: String(req.body.suggestionFor), organization_id: orgId }).update({ ai_suggestion: null });
     res.status(201).json({ ...m, groupId: m.group_id, senderName: m.sender_name, createdAt: m.created_at, group: { id: group.id, name: group.name } });
   } catch (e: any) {
     if (e instanceof SendError) return res.status(e.status).json({ error: e.code, detail: e.message });
+    throw e;
+  }
+});
+/** Send a file (photo, video, audio, document) with an optional caption / quoted reply. Raw file body; see readUpload. */
+messagesRouter.post("/send-media", requireCanSend, readUpload, async (req: AuthRequest, res) => {
+  const orgId = req.user!.organizationId;
+  try {
+    const { message: m, group } = await sendGroupMessage(orgId, String(req.query.groupId || ""), String(req.query.caption || ""),
+      { source: "app", userId: req.user!.id, quotedId: req.query.quotedId ? String(req.query.quotedId) : null, media: uploadedMedia(req) });
+    res.status(201).json({ ...m, groupId: m.group_id, senderName: m.sender_name, createdAt: m.created_at, group: { id: group.id, name: group.name },
+      media: m.media_type ? { type: m.media_type, mime: m.media_mime, name: m.media_name, seconds: null, available: !!m.media_path } : null });
+  } catch (e: any) {
+    if (e instanceof SendError) return res.status(e.status).json({ error: e.message, code: e.code });
     throw e;
   }
 });

@@ -232,7 +232,7 @@ sudo tee "$NGINX_CONF" >/dev/null <<NGINX
 server {
     listen 80;
     server_name $DOMAIN;
-    client_max_body_size 5m;
+    client_max_body_size 20m; # files sent from the inbox / API go up to 16 MB
     location / {
         proxy_pass http://127.0.0.1:4000;
         proxy_http_version 1.1;

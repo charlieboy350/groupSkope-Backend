@@ -33,7 +33,7 @@ export class MockWhatsAppProvider implements WhatsAppProvider {
     return [...groups.values()].filter(g => g.members.has(ME)).map(g => ({ waGroupId: g.waGroupId, name: g.name, participantCount: g.members.size }));
   }
   async checkNumber(_o: string, _c: string, phone: string) { const d = String(phone).replace(/\D/g, ""); return d.length >= 8 ? `${d}@s.whatsapp.net` : null; }
-  async sendToGroup(_o: string, _c: string, g: string, _body?: string) { return { waMessageId: `mock-${g}-${Date.now()}` }; }
+  async sendToGroup(_o: string, _c: string, g: string, _body?: string, _extra?: unknown) { return { waMessageId: `mock-${g}-${Date.now()}` }; }
 
   async getGroupInfo(_o: string, _c: string, g: string) { return view(get(g)); }
   async createGroup(_o: string, _c: string, name: string, phones: string[]) {

@@ -21,6 +21,18 @@ npm run build
 
 # No migrations here — schema changes are run from your Mac (npm run db:migrate:prod).
 
+step "Nginx upload limit"
+# Files sent from the inbox / API go up to 16 MB; servers set up before that allowed 5 MB. Raise it once, safely.
+for CONF in /etc/nginx/sites-available/groupskope /etc/nginx/conf.d/groupskope.conf; do
+  [ -f "$CONF" ] || continue
+  if grep -Eq 'client_max_body_size[[:space:]]+([1-9]|1[0-9])m;' "$CONF"; then
+    sudo cp "$CONF" "$CONF.bak"
+    sudo sed -i -E 's/client_max_body_size[[:space:]]+[0-9]+m;/client_max_body_size 20m;/' "$CONF"
+    if sudo nginx -t >/dev/null 2>&1; then sudo systemctl reload nginx && echo "Raised to 20m in $CONF"
+    else sudo mv "$CONF.bak" "$CONF"; echo "nginx config test failed — left the upload limit unchanged"; fi
+  else echo "OK ($CONF)"; fi
+done
+
 step "Reload API"
 pm2 reload groupskope-api --update-env || pm2 startOrReload ecosystem.config.js
 pm2 save >/dev/null

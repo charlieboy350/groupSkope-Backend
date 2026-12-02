@@ -1,3 +1,8 @@
+/** The message a reply quotes (WhatsApp shows it above the reply). */
+export interface QuoteRef { waMessageId: string; fromMe: boolean; participant?: string | null; body: string }
+/** A file to send: image / video / audio / document. */
+export interface OutMedia { kind: "image" | "video" | "audio" | "document"; data: Buffer; mime: string; fileName?: string | null }
+export interface SendExtra { quoted?: QuoteRef | null; media?: OutMedia | null }
 export interface DiscoveredGroup { waGroupId: string; name: string; participantCount: number }
 /** One WhatsApp number = one connection row = one linked-device session. A workspace can have several. */
 export interface WhatsAppProvider extends GroupAdmin {
@@ -7,7 +12,7 @@ export interface WhatsAppProvider extends GroupAdmin {
   confirmScan(orgId: string, connectionId: string): Promise<{ phoneNumber: string }>;
   listGroups(orgId: string, connectionId: string): Promise<DiscoveredGroup[]>;
   /** Send text to a chat: a group (…@g.us) or a person (…@s.whatsapp.net / …@lid). */
-  sendToGroup(orgId: string, connectionId: string, waGroupId: string, body: string): Promise<{ waMessageId: string }>;
+  sendToGroup(orgId: string, connectionId: string, waGroupId: string, body: string, extra?: SendExtra): Promise<{ waMessageId: string }>;
   /** A phone number's WhatsApp id, or null if it isn't on WhatsApp (to start a 1:1 chat). */
   checkNumber(orgId: string, connectionId: string, phone: string): Promise<string | null>;
 }
