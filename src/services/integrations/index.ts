@@ -31,12 +31,12 @@ export const FIELDS: Record<Provider, { key: string; label: string; secret?: boo
 
 // ---------- secret encryption ----------
 const encKey = () => crypto.createHash("sha256").update(process.env.INTEGRATIONS_SECRET || process.env.JWT_SECRET || "change-me-dev-secret").digest();
-const encrypt = (plain: string) => {
+export const encrypt = (plain: string) => {
   const iv = crypto.randomBytes(12); const c = crypto.createCipheriv("aes-256-gcm", encKey(), iv);
   const data = Buffer.concat([c.update(plain, "utf8"), c.final()]);
   return `enc:v1:${iv.toString("base64")}:${c.getAuthTag().toString("base64")}:${data.toString("base64")}`;
 };
-const decrypt = (v: string) => {
+export const decrypt = (v: string) => {
   if (typeof v !== "string" || !v.startsWith("enc:v1:")) return v;
   const [, , iv, tag, data] = v.split(":");
   const d = crypto.createDecipheriv("aes-256-gcm", encKey(), Buffer.from(iv, "base64")); d.setAuthTag(Buffer.from(tag, "base64"));

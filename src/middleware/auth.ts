@@ -18,6 +18,7 @@ export const clearSuspensionCache = (orgId: string) => suspendCache.delete(orgId
 export const SUSPENDED_MSG = "This account has been suspended. Please contact GroupSkope support.";
 
 export async function requireAuth(req: AuthRequest, res: Response, next: NextFunction) {
+  if ((req as any).apiKey) return next(); // already authenticated by an API key (public /api/v1 routes)
   const h = req.headers.authorization; if (!h?.startsWith("Bearer ")) return res.status(401).json({ error: "unauthorized" });
   try { req.user = jwt.verify(h.slice(7), SECRET) as AuthRequest["user"]; } catch { return res.status(401).json({ error: "invalid token" }); }
   if (!isSuperAdmin(req.user) && req.user?.organizationId && await orgSuspended(req.user.organizationId).catch(() => false))

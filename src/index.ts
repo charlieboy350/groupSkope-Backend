@@ -6,7 +6,7 @@ import { whatsappRouter } from "./routes/whatsapp"; import { groupsRouter } from
 import { messagesRouter } from "./routes/messages"; import { campaignsRouter } from "./routes/campaigns";
 import { ticketsRouter } from "./routes/tickets"; import { automationsRouter } from "./routes/automations";
 import { integrationsRouter } from "./routes/integrations"; import { billingRouter, paddleWebhook } from "./routes/billing";
-import { adminRouter } from "./routes/admin"; import { teamRouter } from "./routes/team"; import { getWhatsAppProvider } from "./services/whatsapp"; import { startCampaignScheduler } from "./services/campaignProcessor";
+import { adminRouter } from "./routes/admin"; import { developerRouter } from "./routes/developer"; import { v1Router } from "./routes/v1"; import { startWebhookWorker } from "./services/webhooks"; import { teamRouter } from "./routes/team"; import { getWhatsAppProvider } from "./services/whatsapp"; import { startCampaignScheduler } from "./services/campaignProcessor";
 const app = express();
 // CORS: in production set CORS_ORIGIN to your Vercel URL(s), comma-separated (e.g. https://app.groupskope.com,https://groupskope.vercel.app).
 // Unset = allow any origin (local dev only).
@@ -24,6 +24,8 @@ app.use("/api/tickets", ticketsRouter); app.use("/api/automations", automationsR
 app.use("/api/integrations", integrationsRouter); app.use("/api/billing", billingRouter);
 app.use("/api/admin", adminRouter);
 app.use("/api/team", teamRouter);
+app.use("/api/developer", developerRouter);
+app.use("/api/v1", v1Router); // public API (API keys)
 app.use((err: any, _req: any, res: any, _next: any) => { console.error(err); res.status(500).json({ error: "internal", detail: String(err?.message || err) }); });
 // Express 4 doesn't catch rejected async handlers, and an unhandled rejection would kill the process —
 // taking every linked WhatsApp session down with it. Log and keep serving instead.
@@ -33,8 +35,9 @@ const port = Number(process.env.PORT || 4000);
 if (require.main === module) app.listen(port, () => {
   console.log(`API on http://localhost:${port}`);
   // DISABLE_BACKGROUND_JOBS=1 (local live mode): only the EC2 server reconnects WhatsApp and sends scheduled campaigns.
-  if (process.env.DISABLE_BACKGROUND_JOBS === "1") { console.log("Background jobs disabled (WhatsApp reconnect, campaign scheduler)"); return; }
+  if (process.env.DISABLE_BACKGROUND_JOBS === "1") { console.log("Background jobs disabled (WhatsApp reconnect, campaign scheduler, webhook deliveries)"); return; }
   startCampaignScheduler();
+  startWebhookWorker();
   const provider: any = getWhatsAppProvider();
   if (typeof provider.restoreAllSessions === "function")
     provider.restoreAllSessions().then((n: number) => n && console.log(`WhatsApp: reconnecting ${n} linked number(s)`)).catch(() => {});

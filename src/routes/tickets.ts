@@ -1,6 +1,7 @@
 import { Router } from "express"; import { db, newId } from "../lib/db"; import { requireAuth, AuthRequest, requireFeature } from "../middleware/auth";
 import { autoSyncTicket } from "../services/integrations"; import { getEntitlements } from "../services/access";
 import type { TicketStatus, TicketPriority } from "../shared";
+import { emitEvent } from "../services/webhooks"; import { publicTicket } from "../services/publicDTO";
 export const ticketsRouter = Router(); ticketsRouter.use(requireAuth, requireFeature("ticketing")); // Pro tier
 const STATUSES: TicketStatus[] = ["OPEN", "IN_PROGRESS", "RESOLVED", "CLOSED"];
 const PRIORITIES: TicketPriority[] = ["LOW", "MEDIUM", "HIGH", "URGENT"];
@@ -44,7 +45,9 @@ ticketsRouter.post("/", async (req: AuthRequest, res) => {
   await db("tickets").insert(t);
   // New tickets go to every integration with auto-sync on (Slack alert, ClickUp task, Jira issue).
   if ((await getEntitlements(orgId)).features.includes("integrations")) autoSyncTicket(orgId, t.id).catch(() => {});
-  res.status(201).json(t);
+  const saved = await db("tickets").where({ id: t.id }).first();
+  emitEvent(orgId, "ticket.created", { ticket: publicTicket(saved), source: (req as any).apiKey ? "api" : "app" });
+  res.status(201).json(saved);
 });
 ticketsRouter.patch("/:id", async (req: AuthRequest, res) => {
   const orgId = req.user!.organizationId; const b = req.body ?? {};
@@ -56,7 +59,11 @@ ticketsRouter.patch("/:id", async (req: AuthRequest, res) => {
   if (b.title !== undefined) { const t = String(b.title).trim(); if (!t) return bad(res, "The title can't be empty."); patch.title = t.slice(0, 255); }
   if ("assigneeId" in b) { const a = await ownAssignee(orgId, b.assigneeId); if (a === undefined) return bad(res, "Assign the ticket to someone on your team."); patch.assignee_id = a; }
   await db("tickets").where({ id: own.id, organization_id: orgId }).update(patch);
-  res.json(await db("tickets").where({ id: own.id, organization_id: orgId }).first());
+  const saved = await db("tickets").where({ id: own.id, organization_id: orgId }).first();
+  const changed = (["status", "priority", "title", "assignee_id"] as const).filter(k => k in patch && patch[k] !== own[k]);
+  if (changed.length) emitEvent(orgId, "ticket.updated", { ticket: publicTicket(saved), changed: changed.map(k => k === "assignee_id" ? "assigneeId" : k),
+    previous: Object.fromEntries(changed.map(k => [k === "assignee_id" ? "assigneeId" : k, own[k] ?? null])), source: (req as any).apiKey ? "api" : "app" });
+  res.json(saved);
 });
 ticketsRouter.delete("/:id", async (req: AuthRequest, res) => {
   const n = await db("tickets").where({ id: req.params.id, organization_id: req.user!.organizationId }).del();

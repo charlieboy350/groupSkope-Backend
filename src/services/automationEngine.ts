@@ -1,3 +1,4 @@
+import { emitEvent } from "./webhooks"; import { publicTicket } from "./publicDTO";
 import { db, newId } from "../lib/db";
 import { renderTemplate } from "../shared";
 import { getEntitlements } from "./access";
@@ -44,6 +45,7 @@ async function createTicket(orgId: string, msg: Msg, priority: string, canIntegr
   await db("tickets").insert({ id, organization_id: orgId, message_id: msg.id, title: (title || msg.body).slice(0, 120), priority: p,
     sla_due_at: new Date(Date.now() + SLA_HOURS[p] * 3600_000) });
   if (canIntegrate) autoSyncTicket(orgId, id).catch(() => {});
+  db("tickets").where({ id }).first().then(t => t && emitEvent(orgId, "ticket.created", { ticket: publicTicket(t), source: "automation" })).catch(() => {});
   return id;
 }
 

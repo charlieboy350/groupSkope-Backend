@@ -2,6 +2,7 @@ import { Router, Response } from "express"; import { db, newId } from "../lib/db
 import { getEntitlements, groupLimitBlock } from "../services/access";
 import { getWhatsAppProvider } from "../services/whatsapp";
 import { parsePhones } from "../services/whatsapp/groupUtils";
+import { emitEvent } from "../services/webhooks";
 import type { GroupInfo, GroupSetting, ParticipantAction } from "../services/whatsapp/types";
 export const groupsRouter = Router(); groupsRouter.use(requireAuth);
 // Normalise snake_case rows to the DTO the web app uses.
@@ -97,6 +98,8 @@ groupsRouter.post("/", canManage, requireCanSend, async (req: AuthRequest, res) 
     const row = await db("wa_groups").where({ connection_id: conn.id, wa_group_id: info.waGroupId }).first();
     let inviteLink: string | null = null;
     if (results.some(r => !r.ok)) inviteLink = await wa.getInviteLink(orgId, conn.id, info.waGroupId).catch(() => null); // for people who couldn't be added
+    emitEvent(orgId, "group.created", { group: { id: row.id, name: row.name, waGroupId: row.wa_group_id, numberId: conn.id, participantCount: row.participant_count },
+      members: results, source: (req as any).apiKey ? "api" : "app" });
     res.status(201).json({ group: groupDTO(row), results, inviteLink, warnings, selected: selectable });
   } catch (e) { providerError(res, e); }
 });

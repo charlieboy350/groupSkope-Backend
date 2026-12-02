@@ -19,6 +19,8 @@ import type { Agent } from "https"; // Baileys' socket config types its proxy ag
 import { WhatsAppProvider, DiscoveredGroup, GroupInfo, GroupMember, GroupSetting, ParticipantAction, ParticipantResult } from "./types";
 import { toWaJid, phoneDigits, participantReason, sleep as gsleep } from "./groupUtils";
 import { db, newId } from "../../lib/db";
+import { emitEvent } from "../webhooks";
+import { publicMessage } from "../publicDTO";
 
 /** Baileys' WebSocket ignores env proxies — build an agent when a proxy is configured (dev sandboxes, corporate egress).
  *  Typed require: https-proxy-agent v9 ships ESM-style types that this project's legacy moduleResolution can't resolve. */
@@ -240,7 +242,19 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
         }
       };
       sock.ev.on("groups.update", updates => { for (const u of updates) if (u.id) refreshGroup(u.id).catch(() => {}); });
-      sock.ev.on("group-participants.update", ev => { refreshGroup(ev.id).catch(() => {}); });
+      sock.ev.on("group-participants.update", ev => {
+        refreshGroup(ev.id).catch(() => {});
+        // Webhook: who joined / left / was promoted — fires for changes from groupSkope, the API and the phone alike.
+        (async () => {
+          const row = await db("wa_groups").where({ organization_id: s.orgId, connection_id: s.connectionId, wa_group_id: ev.id }).first();
+          if (!row) return;
+          const who = (p: any) => { const j = typeof p === "string" ? p : (p?.phoneNumber || p?.jid || p?.id || "");
+            return j.endsWith("@s.whatsapp.net") ? "+" + j.split("@")[0].split(":")[0] : j; };
+          const author = (ev as any).author ? who((ev as any).author) : null;
+          await emitEvent(s.orgId, "group.members_changed", { group: { id: row.id, name: row.name, waGroupId: row.wa_group_id },
+            action: ev.action, members: ((ev as any).participants || []).map(who), by: author });
+        })().catch(() => {});
+      });
 
       // Recent history WhatsApp pushes right after linking — keep the group messages so the inbox isn't empty.
       sock.ev.on("messaging-history.set", async ({ messages }) => {
@@ -296,6 +310,9 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
       ...mediaColumns(msg, content),
     };
     await db("messages").insert(row);
+    // Webhooks: live messages in groups the workspace manages (not the history backfill after linking).
+    if (live && group.selected) emitEvent(orgId, fromMe ? "message.sent" : "message.received",
+      { message: publicMessage(row, group), ...(fromMe ? { source: "phone" } : {}) });
     // Pre-fetch media for groups you manage so it opens instantly (and before WhatsApp's media links expire).
     if (row.media_type && group.selected) this.getMediaFile(orgId, row.id)
       .then(async () => {

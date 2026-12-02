@@ -1,6 +1,7 @@
 import { openFile } from "../lib/storage";
 import { Router } from "express"; import { db, newId } from "../lib/db"; import { requireAuth, AuthRequest, requireCanSend } from "../middleware/auth";
 import { evaluateMessage } from "../services/automationEngine"; import { getWhatsAppProvider } from "../services/whatsapp"; import { transcribeMessage, transcriptionConfigured } from "../services/transcription"; import { canSpend } from "../services/wallet"; import { getEntitlements, featureBlock } from "../services/access";
+import { sendGroupMessage, SendError } from "../services/sendMessage";
 export const messagesRouter = Router(); messagesRouter.use(requireAuth);
 messagesRouter.get("/", async (req: AuthRequest, res) => {
   let q = db("messages").where({ "messages.organization_id": req.user!.organizationId }).orderBy("messages.created_at", "desc").limit(200);
@@ -24,24 +25,16 @@ messagesRouter.patch("/:id/assign", async (req: AuthRequest, res) => { await db(
 messagesRouter.patch("/:id/labels", async (req: AuthRequest, res) => { await db("messages").where({ id: req.params.id, organization_id: req.user!.organizationId }).update({ labels: req.body.labels || [] }); res.json(await db("messages").where({ id: req.params.id, organization_id: req.user!.organizationId }).first()); });
 /** Reply into a selected group from the inbox: sends through the WhatsApp provider, then records the OUTBOUND message. */
 messagesRouter.post("/send", requireCanSend, async (req: AuthRequest, res) => {
-  const orgId = req.user!.organizationId; const body = String(req.body?.body || "").trim();
-  if (!body) return res.status(400).json({ error: "empty_message" });
-  const group = await db("wa_groups").where({ id: req.body?.groupId, organization_id: orgId }).first();
-  if (!group) return res.status(404).json({ error: "group_not_found" });
-  if (!group.selected) return res.status(400).json({ error: "group_not_selected", detail: "Select this group in Onboarding before messaging it." });
-  let waMessageId = "";
-  try { ({ waMessageId } = await getWhatsAppProvider().sendToGroup(orgId, group.connection_id, group.wa_group_id, body)); }
-  catch (e: any) { const msg = String(e?.message || e); return res.status(msg.startsWith("not_connected_yet") ? 409 : 502).json({ error: msg.startsWith("not_connected_yet") ? "not_connected_yet" : "send_failed", detail: msg }); }
-  // Outbound messages speak for the business: label them with the company name from registration.
-  const org = await db("organizations").where({ id: orgId }).first();
-  const m = { id: newId(), organization_id: orgId, group_id: group.id, body, direction: "OUTBOUND", is_group: true,
-    sender_name: org?.name || "Business", wa_message_id: waMessageId || null };
-  const already = waMessageId ? await db("messages").where({ organization_id: orgId, wa_message_id: waMessageId }).first() : null;
-  if (already) return res.status(201).json({ ...already, groupId: already.group_id, senderName: already.sender_name, createdAt: already.created_at, group: { id: group.id, name: group.name } });
-  await db("messages").insert(m);
-  // Sent from an AI suggestion → clear it so the inbox stops showing the draft.
-  if (req.body?.suggestionFor) await db("messages").where({ id: String(req.body.suggestionFor), organization_id: orgId }).update({ ai_suggestion: null });
-  res.status(201).json({ ...m, groupId: m.group_id, senderName: m.sender_name, createdAt: new Date(), group: { id: group.id, name: group.name } });
+  const orgId = req.user!.organizationId;
+  try {
+    const { message: m, group } = await sendGroupMessage(orgId, String(req.body?.groupId || ""), req.body?.body);
+    // Sent from an AI suggestion → clear it so the inbox stops showing the draft.
+    if (req.body?.suggestionFor) await db("messages").where({ id: String(req.body.suggestionFor), organization_id: orgId }).update({ ai_suggestion: null });
+    res.status(201).json({ ...m, groupId: m.group_id, senderName: m.sender_name, createdAt: m.created_at, group: { id: group.id, name: group.name } });
+  } catch (e: any) {
+    if (e instanceof SendError) return res.status(e.status).json({ error: e.code, detail: e.message });
+    throw e;
+  }
 });
 /** Media for a message (image / voice note / video / document) — downloaded from WhatsApp on first request, then cached. */
 messagesRouter.get("/:id/media", async (req: AuthRequest, res) => {
