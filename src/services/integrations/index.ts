@@ -140,7 +140,9 @@ export async function syncTicket(organizationId: string, provider: Provider, tic
   const cfg = await db("integration_configs").where({ organization_id: organizationId, provider }).first();
   if (!cfg?.enabled) throw new Error(`${provider} integration is not enabled`);
   const t = await db("tickets").where({ "tickets.id": ticketId, "tickets.organization_id": organizationId })
-    .leftJoin("messages", "tickets.message_id", "messages.id").leftJoin("wa_groups", "messages.group_id", "wa_groups.id")
+    // Joins scoped to the ticket's workspace: never send another workspace's message to Slack / ClickUp / Jira.
+    .leftJoin("messages", function () { this.on("tickets.message_id", "messages.id").andOn("messages.organization_id", "tickets.organization_id"); })
+    .leftJoin("wa_groups", function () { this.on("messages.group_id", "wa_groups.id").andOn("wa_groups.organization_id", "tickets.organization_id"); })
     .select("tickets.*", "messages.body as message_body", "messages.sender_name", "wa_groups.name as group_name").first();
   if (!t) throw new Error("ticket not found");
   const { externalId, url } = await pushTicket(provider, cfg.config, { id: t.id, title: t.title, description: t.description, priority: t.priority,
