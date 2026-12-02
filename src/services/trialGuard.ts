@@ -5,9 +5,9 @@ import { db, newId } from "../lib/db";
  * One free trial per WhatsApp number.
  * Emails are free to make; a WhatsApp number needs a real SIM, and the app is useless without linking one. So every
  * number a workspace links is remembered (as a hash + last 4 digits, kept even if the workspace is deleted), and when
- * a workspace ON A FREE TRIAL links a number that already belonged to another workspace that never paid, its trial
- * ends at once and it must choose a plan. The number still links, so nothing is lost when they pay.
- * Never affects paying workspaces, numbers whose earlier workspace paid, or workspaces a superadmin marked exempt.
+ * a workspace ON A FREE TRIAL links a number that was ever linked to another workspace (paid or not), its trial
+ * ends at once and it must choose a plan: each number gets one free trial, ever. The number still links, so nothing
+ * is lost when they pay. Never affects paying workspaces or workspaces a superadmin marked exempt.
  */
 export const phoneHash = (digits: string) => crypto.createHash("sha256").update("groupskope-trial-v1:" + digits).digest("hex"); // same as the migration
 const digitsOf = (phone: string) => String(phone || "").split("@")[0].split(":")[0].replace(/\D/g, "");
@@ -40,10 +40,8 @@ export async function checkLinkedNumber(orgId: string, phone: string): Promise<s
   const [org, sub] = await Promise.all([db("organizations").where({ id: orgId }).first(), db("subscriptions").where({ organization_id: orgId }).first()]);
   if (!org || !sub || org.trial_exempt || paid || sub.status !== "trialing") return null; // only free trials are checked
 
-  const earlier = await db("trial_numbers").where({ phone_hash: hash }).whereNot({ organization_id: orgId }).orderBy("first_linked_at");
-  for (const e of earlier) {
-    const p = await everPaid(e.organization_id);
-    if (p === true || (p === null && e.org_paid)) continue; // that workspace paid: fine to trial again
+  const e = await db("trial_numbers").where({ phone_hash: hash }).whereNot({ organization_id: orgId }).orderBy("first_linked_at").first();
+  if (e) { // one free trial per number, ever — even if that earlier workspace paid and later cancelled
     const reason = `The WhatsApp number ending ${last4} has already used its free trial in another workspace.`;
     await db.transaction(async trx => {
       await trx("subscriptions").where({ id: sub.id }).update({ status: "awaiting_payment", current_period_end: new Date(), updated_at: new Date() });
