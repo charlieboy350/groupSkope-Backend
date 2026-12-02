@@ -106,7 +106,7 @@ export function verifyEmailEmail(name: string, url: string): Pick<Email, "subjec
   return {
     subject: "Confirm your email for GroupSkope",
     html: layout("Confirm your email",
-      `<p style="margin:0 0 12px">Hi ${esc(name || "there")}, please confirm this is your email address. You'll need to before you can link a WhatsApp number.</p>
+      `<p style="margin:0 0 12px">Hi ${esc(name || "there")}, please confirm this is your email address to open your GroupSkope account and start your free trial.</p>
        <p style="margin:0 0 12px;color:#64748b;font-size:13px">The link works for 3 days. Didn't sign up? Ignore this email.</p>`,
       { label: "Confirm my email", url }),
     text: `Hi ${name || "there"},\n\nConfirm your email for GroupSkope (link valid for 3 days):\n${url}\n\nDidn't sign up? Ignore this email.\n`,
