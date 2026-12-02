@@ -4,7 +4,7 @@ import { requireAuth, requireSuperAdmin, isSuperAdmin, AuthRequest } from "../mi
 import { PLANS, PlanId, entitlementsFor, TERMS_VERSION } from "../shared";
 import bcrypt from "bcryptjs";
 import { newId } from "../lib/db";
-import { paddleList, paddleCfg, PaddleEnv } from "../services/paddle";
+import { paddleList, paddleCfg, PaddleEnv, newCompanySandbox } from "../services/paddle";
 import { clearSuspensionCache } from "../middleware/auth";
 import { getWhatsAppProvider } from "../services/whatsapp";
 import { sendOwnerInvite, inviteStatus } from "../services/invites";
@@ -241,7 +241,7 @@ adminRouter.post("/orgs", async (req: AuthRequest, res) => {
   const companyName = String(b.companyName || "").trim(); const ownerName = String(b.ownerName || "").trim();
   const email = String(b.email || "").trim().toLowerCase(); const password = String(b.password || "");
   const planId: PlanId = b.planId === "pro_40" ? "pro_40" : "core_29";
-  const trialDays = Math.round(Number(b.trialDays ?? 14)); const sandbox = b.sandbox === true; const sendInvite = b.sendInvite !== false;
+  const trialDays = Math.round(Number(b.trialDays ?? 14)); const sandbox = b.sandbox === true || (b.sandbox === undefined && newCompanySandbox(null)); /* no live Paddle yet → test mode */ const sendInvite = b.sendInvite !== false;
   if (!companyName || !ownerName || !/^\S+@\S+\.\S+$/.test(email)) return res.status(400).json({ error: "company name, owner name and a valid email are required" });
   if (password && password.length < 8) return res.status(400).json({ error: "password must be at least 8 characters (or leave it empty — the invite lets them choose one)" });
   if (!password && !sendInvite) return res.status(400).json({ error: "set a password or send the invite email — otherwise they can't log in" });

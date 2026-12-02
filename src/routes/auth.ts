@@ -1,6 +1,6 @@
 import { Router } from "express";
 import crypto from "crypto";
-import { isSandboxEmail } from "../services/paddle";
+import { newCompanySandbox } from "../services/paddle";
 import { TERMS_VERSION } from "../shared";
 import { sendEmail, sendSafe, welcomeEmail, resetPasswordEmail, appUrl } from "../services/mailer";
 import { isDisposableEmail, DISPOSABLE_MSG, domainAcceptsMail, NO_MAIL_MSG } from "../lib/disposableEmails";
@@ -51,7 +51,7 @@ authRouter.post("/register", async (req, res) => {
   const orgId = newId();
   await db.transaction(async trx => {
     // Test companies (sign-ups from PADDLE_SANDBOX_EMAIL_DOMAINS) pay through Paddle sandbox.
-    await trx("organizations").insert({ id: orgId, name: orgName || `${name}'s Business`, paddle_sandbox: isSandboxEmail(email) });
+    await trx("organizations").insert({ id: orgId, name: orgName || `${name}'s Business`, paddle_sandbox: newCompanySandbox(email) });
     await trx("subscriptions").insert({ id: newId(), organization_id: orgId, plan_id: planId === "pro_40" ? "pro_40" : "core_29",
       current_period_end: new Date(Date.now() + 14 * 86400_000) }); // 14-day trial
     await trx("ai_configs").insert({ id: newId(), organization_id: orgId });
