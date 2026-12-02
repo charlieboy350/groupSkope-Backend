@@ -531,7 +531,7 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
     const content: any = !m ? { text: body }
       : m.kind === "image" ? { image: m.data, mimetype: m.mime, caption }
       : m.kind === "video" ? { video: m.data, mimetype: m.mime, caption }
-      : m.kind === "audio" ? { audio: m.data, mimetype: m.mime, ptt: false }
+      : m.kind === "audio" ? { audio: m.data, mimetype: m.mime, ptt: !!m.voice, ...(m.seconds ? { seconds: m.seconds } : {}) }
       : { document: m.data, mimetype: m.mime, fileName: m.fileName || "file", caption };
     const sent = await s.socket.sendMessage(waGroupId, content, quoted ? { quoted } : undefined);
     return { waMessageId: sent?.key?.id || "" };

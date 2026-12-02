@@ -6,6 +6,7 @@ import { publicMessage } from "./publicDTO";
 import { putFile } from "../lib/storage";
 import { claimOnReply } from "./assignment";
 import express from "express";
+import { toVoiceNote, VOICE_MIME } from "../lib/voice";
 export { publicMessage };
 
 /** Error with an HTTP status and a stable code, for routes to pass straight through. */
@@ -38,7 +39,7 @@ export type SendOptions = { source?: "app" | "api"; userId?: string | null; quot
  * and/or a quoted reply. Used by the inbox and the public API.
  */
 export async function sendGroupMessage(orgId: string, groupId: string, rawBody: string, opts: SendOptions = {}) {
-  const body = String(rawBody || "").trim(); const media = opts.media || null;
+  const body = String(rawBody || "").trim(); let media = opts.media || null;
   if (!body && !media) throw new SendError(400, "empty_message", "The message is empty.");
   if (body.length > 4096) throw new SendError(400, "message_too_long", "Messages can be up to 4096 characters.");
   if (media && media.data.length > MAX_MEDIA_BYTES) throw new SendError(413, "file_too_large", "Files can be up to 16 MB.");
@@ -61,6 +62,11 @@ export async function sendGroupMessage(orgId: string, groupId: string, rawBody: 
     quoted = { waMessageId: quotedRow.wa_message_id, fromMe, participant: fromMe ? null : quotedRow.sender_wa_id, body: quotedRow.body || "" };
   }
 
+  // Voice note recorded in the browser → WhatsApp's voice format (OGG/Opus).
+  if (media?.voice) {
+    try { media = { ...media, data: await toVoiceNote(media.data), mime: VOICE_MIME, fileName: null }; }
+    catch (e: any) { console.error("[send] voice convert failed:", String(e?.message || e).slice(0, 200)); throw new SendError(422, "voice_failed", "Couldn't prepare the voice message — try recording again."); }
+  }
   // Keep a copy of the file so the inbox can show it (S3). Sending still works if storage isn't set up.
   const id = newId(); let mediaPath: string | null = null;
   if (media) {
@@ -76,11 +82,12 @@ export async function sendGroupMessage(orgId: string, groupId: string, rawBody: 
   if (already) return { message: already, group, created: false };
   // Outbound messages speak for the business: label them with the company name from registration.
   const org = await db("organizations").where({ id: orgId }).first();
-  const label = media ? (media.kind === "document" && media.fileName ? `[Document: ${media.fileName}]` : LABEL[media.kind]) : "";
+  const label = media ? (media.voice ? "[Voice message]" : media.kind === "document" && media.fileName ? `[Document: ${media.fileName}]` : LABEL[media.kind]) : "";
   const m: any = { id, organization_id: orgId, group_id: group.id, body: body || label, direction: "OUTBOUND", is_group: group.kind !== "direct",
     sender_name: org?.name || "Business", wa_message_id: waMessageId || null, sent_by_id: opts.userId || null,
     quoted_message_id: quotedRow?.id || null, quoted_wa_id: quotedRow?.wa_message_id || null,
-    ...(media ? { media_type: media.kind, media_mime: media.mime, media_name: media.fileName || null, media_path: mediaPath } : {}) };
+    ...(media ? { media_type: media.voice ? "voice" : media.kind, media_mime: media.mime, media_name: media.fileName || null, media_path: mediaPath,
+      ...(media.seconds ? { media_seconds: media.seconds } : {}) } : {}) };
   await db("messages").insert(m);
   // Replying answers the group's flagged messages ("needs reply").
   await db("messages").where({ organization_id: orgId, group_id: group.id }).whereNotNull("flagged_at").update({ flagged_at: null, flagged_by_id: null });
@@ -108,5 +115,8 @@ export function uploadedMedia(req: any): OutMedia {
   const mime = String(req.headers["content-type"] || "application/octet-stream").split(";")[0].trim().toLowerCase() || "application/octet-stream";
   const kind = mediaKind(mime);
   const fileName = cleanFileName(req.query.name) || (kind === "document" ? `file.${extOf(mime)}` : null);
-  return { kind, data, mime, fileName };
+  // ?voice=1 marks a recording from the mic button (sent as a voice message); ?seconds= its length.
+  const voice = kind === "audio" && String(req.query.voice || "") === "1";
+  const seconds = voice ? Math.max(1, Math.min(3600, Math.round(Number(req.query.seconds) || 0))) || null : null;
+  return { kind, data, mime, fileName: voice ? null : fileName, voice, seconds };
 }

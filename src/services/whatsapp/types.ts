@@ -1,7 +1,8 @@
 /** The message a reply quotes (WhatsApp shows it above the reply). */
 export interface QuoteRef { waMessageId: string; fromMe: boolean; participant?: string | null; body: string }
 /** A file to send: image / video / audio / document. */
-export interface OutMedia { kind: "image" | "video" | "audio" | "document"; data: Buffer; mime: string; fileName?: string | null }
+export interface OutMedia { kind: "image" | "video" | "audio" | "document"; data: Buffer; mime: string; fileName?: string | null;
+  /** Recorded voice note: sent as a WhatsApp voice message (OGG/Opus, ptt). */ voice?: boolean; seconds?: number | null }
 export interface SendExtra { quoted?: QuoteRef | null; media?: OutMedia | null }
 export interface DiscoveredGroup { waGroupId: string; name: string; participantCount: number }
 /** One WhatsApp number = one connection row = one linked-device session. A workspace can have several. */
