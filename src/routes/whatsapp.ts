@@ -112,7 +112,10 @@ async function syncGroups(orgId: string, connectionId: string) {
   const discovered = await getWhatsAppProvider().listGroups(orgId, connectionId);
   for (const g of discovered) await db("wa_groups").insert({ id: newId(), organization_id: orgId, connection_id: connectionId,
       wa_group_id: g.waGroupId, name: g.name, participant_count: g.participantCount })
-    .onConflict(["connection_id", "wa_group_id"]).merge({ name: g.name, participant_count: g.participantCount, updated_at: new Date() });
+    .onConflict(["connection_id", "wa_group_id"]).merge({ name: g.name, participant_count: g.participantCount, left_at: null, updated_at: new Date() });
+  // Groups this number is no longer in (left or removed on the phone): hide them, keep their history.
+  await db("wa_groups").where({ organization_id: orgId, connection_id: connectionId }).whereNull("left_at")
+    .whereNotIn("wa_group_id", discovered.map(g => g.waGroupId)).update({ left_at: new Date(), selected: false, updated_at: new Date() });
   await conns().where({ id: connectionId }).update({ last_synced_at: new Date(), updated_at: new Date() });
   return discovered.length;
 }

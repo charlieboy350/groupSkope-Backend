@@ -16,7 +16,8 @@ import makeWASocket, {
   type WAMessage,
 } from "@whiskeysockets/baileys";
 import type { Agent } from "https"; // Baileys' socket config types its proxy agent as https.Agent
-import { WhatsAppProvider, DiscoveredGroup } from "./types";
+import { WhatsAppProvider, DiscoveredGroup, GroupInfo, GroupMember, GroupSetting, ParticipantAction, ParticipantResult } from "./types";
+import { toWaJid, phoneDigits, participantReason, sleep as gsleep } from "./groupUtils";
 import { db, newId } from "../../lib/db";
 
 /** Baileys' WebSocket ignores env proxies — build an agent when a proxy is configured (dev sandboxes, corporate egress).
@@ -58,6 +59,9 @@ interface WASession {
 }
 
 const sessions = new Map<string, WASession>();
+/** Per-number chain of group admin actions, spaced GROUP_OP_GAP_MS apart. */
+const groupQueue = new Map<string, Promise<void>>();
+const GROUP_OP_GAP_MS = Math.max(0, Number(process.env.WA_GROUP_OP_GAP_MS || 1500));
 /** De-dupes concurrent downloads of the same media (module-level: a new provider instance is made per request). */
 const inflight = new Map<string, Promise<{ ref: string; mime: string; name: string | null }>>();
 
@@ -222,6 +226,21 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
         if (evt.type !== "notify") { debug(s.orgId, `skip upsert type=${evt.type} n=${evt.messages.length}`); return; }
         for (const msg of evt.messages) this.storeMessage(s, msg, true).catch(e => debug(s.orgId, `store error ${e?.message || e}`));
       });
+
+      // Group changes made on the phone or by other admins: keep our name / member count current.
+      const refreshGroup = async (jid: string) => {
+        const row = await db("wa_groups").where({ organization_id: s.orgId, connection_id: s.connectionId, wa_group_id: jid }).first();
+        if (!row) return;
+        try {
+          const m: any = await sock.groupMetadata(jid);
+          await db("wa_groups").where({ id: row.id }).update({ name: m.subject || row.name, description: m.desc || null,
+            participant_count: (m.participants || []).length, left_at: null, updated_at: new Date() });
+        } catch { // no longer a member (removed from the group): hide it, keep its history
+          await db("wa_groups").where({ id: row.id }).update({ left_at: new Date(), selected: false, updated_at: new Date() });
+        }
+      };
+      sock.ev.on("groups.update", updates => { for (const u of updates) if (u.id) refreshGroup(u.id).catch(() => {}); });
+      sock.ev.on("group-participants.update", ev => { refreshGroup(ev.id).catch(() => {}); });
 
       // Recent history WhatsApp pushes right after linking — keep the group messages so the inbox isn't empty.
       sock.ev.on("messaging-history.set", async ({ messages }) => {
@@ -407,6 +426,126 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
     const sent = await s.socket.sendMessage(waGroupId, { text: body });
     return { waMessageId: sent?.key?.id || "" };
   }
+
+  // ---------- group management ----------
+
+  /** Connected socket for a number, or a not_connected_yet error. */
+  private async sock(orgId: string, connectionId: string): Promise<WASocket> {
+    const s = await this.ensureSession(orgId, connectionId, 8000);
+    if (s.status !== "connected" || !s.socket) throw new Error("not_connected_yet: this WhatsApp number is not connected.");
+    return s.socket;
+  }
+  /** Space out group changes per number (bursts of admin actions are a ban signal for WhatsApp). */
+  private async paced<T>(connectionId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = groupQueue.get(connectionId) || Promise.resolve();
+    const run = prev.catch(() => {}).then(async () => { try { return await fn(); } finally { await gsleep(GROUP_OP_GAP_MS); } });
+    groupQueue.set(connectionId, run.then(() => {}, () => {}));
+    return run;
+  }
+  private toInfo(sock: WASocket, m: any): GroupInfo {
+    const mine = new Set([sock.user?.id, (sock.user as any)?.lid].filter(Boolean).map((j: any) => String(j).split("@")[0].split(":")[0]));
+    const members: GroupMember[] = (m.participants || []).map((p: any) => {
+      const ids = [p.id, p.jid, p.lid].filter(Boolean).map((j: string) => j.split("@")[0].split(":")[0]);
+      const pn = [p.jid, p.id].find((j: string | undefined) => j && j.endsWith("@s.whatsapp.net"));
+      return { id: p.id, phone: pn ? "+" + pn.split("@")[0].split(":")[0] : null, name: p.notify || p.name || p.verifiedName || null,
+        role: p.admin === "superadmin" ? "superadmin" : p.admin === "admin" ? "admin" : "member", isMe: ids.some(i => mine.has(i)) };
+    });
+    const me = members.find(x => x.isMe);
+    return { waGroupId: m.id, name: m.subject || m.id, description: m.desc || null, owner: m.owner || null,
+      createdAt: m.creation ? new Date(m.creation * 1000).toISOString() : null,
+      announce: !!m.announce, restrict: !!m.restrict, memberAddMode: !!m.memberAddMode, joinApproval: !!m.joinApprovalMode,
+      ephemeralSeconds: Number(m.ephemeralDuration || 0), meIsAdmin: !!me && me.role !== "member", members };
+  }
+  /** Which of these numbers have WhatsApp. Unknown (lookup failed) counts as existing so the add itself reports the reason. */
+  private async existing(sock: WASocket, jids: string[]): Promise<Set<string>> {
+    try {
+      const r: any[] = (await (sock as any).onWhatsApp(...jids)) || [];
+      const found = new Set(r.filter(x => x?.exists).map(x => phoneDigits(x.jid)));
+      return new Set(jids.filter(j => found.has(phoneDigits(j))));
+    } catch { return new Set(jids); }
+  }
+
+  async getGroupInfo(orgId: string, connectionId: string, waGroupId: string): Promise<GroupInfo> {
+    const sock = await this.sock(orgId, connectionId);
+    return this.toInfo(sock, await sock.groupMetadata(waGroupId));
+  }
+
+  async createGroup(orgId: string, connectionId: string, name: string, phones: string[]) {
+    const sock = await this.sock(orgId, connectionId);
+    const jids = phones.map(toWaJid);
+    const ok = await this.existing(sock, jids);
+    const results: ParticipantResult[] = jids.filter(j => !ok.has(j)).map(j => ({ phone: "+" + phoneDigits(j), ok: false, status: "404", reason: participantReason("404", "add") }));
+    // WhatsApp needs at least one other member to create a group.
+    if (!ok.size) throw new Error("invalid_phone: none of these numbers are on WhatsApp — a new group needs at least one member.");
+    const meta: any = await this.paced(connectionId, () => sock.groupCreate(name, [...ok]));
+    const inGroup = new Set((meta.participants || []).map((p: any) => phoneDigits(p.jid || p.id)));
+    for (const j of ok) { const d = phoneDigits(j);
+      results.push(inGroup.has(d) ? { phone: "+" + d, ok: true, status: "200" } : { phone: "+" + d, ok: false, status: "403", reason: participantReason("403", "add") }); }
+    return { info: this.toInfo(sock, await sock.groupMetadata(meta.id).catch(() => meta)), results };
+  }
+
+  async updateParticipants(orgId: string, connectionId: string, waGroupId: string, phones: string[], action: ParticipantAction): Promise<ParticipantResult[]> {
+    const sock = await this.sock(orgId, connectionId);
+    const meta = await sock.groupMetadata(waGroupId);
+    if (!this.toInfo(sock, meta).meIsAdmin) throw new Error("not_admin: this WhatsApp number isn't an admin of the group, so it can't change members.");
+    const results: ParticipantResult[] = [];
+    let jids = phones.map(toWaJid);
+    if (action === "add") {
+      const ok = await this.existing(sock, jids);
+      for (const j of jids) if (!ok.has(j)) results.push({ phone: "+" + phoneDigits(j), ok: false, status: "404", reason: participantReason("404", "add") });
+      jids = jids.filter(j => ok.has(j));
+    } else {
+      // remove / promote / demote: use the id WhatsApp knows them by in this group (may be a @lid id).
+      const byPhone = new Map<string, string>();
+      for (const p of meta.participants as any[]) for (const j of [p.jid, p.id]) if (j && j.endsWith("@s.whatsapp.net")) byPhone.set(phoneDigits(j), p.id);
+      const mapped: string[] = [];
+      for (const j of jids) { const id = byPhone.get(phoneDigits(j));
+        if (id) mapped.push(id); else results.push({ phone: "+" + phoneDigits(j), ok: false, status: "404", reason: "Not a member of this group" }); }
+      jids = mapped;
+    }
+    for (let i = 0; i < jids.length; i += 20) { // WhatsApp handles small batches more reliably
+      const chunk = jids.slice(i, i + 20);
+      const r = await this.paced(connectionId, () => sock.groupParticipantsUpdate(waGroupId, chunk, action));
+      chunk.forEach((j, k) => {
+        const hit = r.find(x => x.jid && phoneDigits(x.jid) === phoneDigits(j)) || r[k];
+        const status = String(hit?.status ?? "500");
+        const phone = j.endsWith("@s.whatsapp.net") ? "+" + phoneDigits(j)
+          : ((meta.participants as any[]).find(p => p.id === j)?.jid ? "+" + phoneDigits((meta.participants as any[]).find(p => p.id === j).jid) : j);
+        results.push(status === "200" ? { phone, ok: true, status } : { phone, ok: false, status, reason: participantReason(status, action) });
+      });
+    }
+    return results;
+  }
+
+  private async adminOp(orgId: string, connectionId: string, waGroupId: string, fn: (sock: WASocket) => Promise<any>) {
+    const sock = await this.sock(orgId, connectionId);
+    try { return await this.paced(connectionId, () => fn(sock)); }
+    catch (e: any) {
+      const code = String(e?.output?.statusCode || e?.data || e?.message || "");
+      if (/401|403|not-authorized|forbidden/i.test(code)) throw new Error("not_admin: this WhatsApp number isn't an admin of the group.");
+      throw e;
+    }
+  }
+  async updateGroupName(o: string, c: string, g: string, name: string) { await this.adminOp(o, c, g, s => s.groupUpdateSubject(g, name)); }
+  async updateGroupDescription(o: string, c: string, g: string, d: string) { await this.adminOp(o, c, g, s => s.groupUpdateDescription(g, d || undefined)); }
+  async updateGroupSetting(o: string, c: string, g: string, setting: GroupSetting) {
+    await this.adminOp(o, c, g, s =>
+      setting === "admin_add" || setting === "all_member_add" ? s.groupMemberAddMode(g, setting)
+      : setting === "approval_on" || setting === "approval_off" ? s.groupJoinApprovalMode(g, setting === "approval_on" ? "on" : "off")
+      : s.groupSettingUpdate(g, setting));
+  }
+  async setDisappearing(o: string, c: string, g: string, seconds: number) { await this.adminOp(o, c, g, s => s.groupToggleEphemeral(g, seconds)); }
+  async getInviteLink(o: string, c: string, g: string) {
+    const code = await this.adminOp(o, c, g, s => s.groupInviteCode(g));
+    if (!code) throw new Error("not_admin: WhatsApp didn't return an invite link — the number must be a group admin.");
+    return `https://chat.whatsapp.com/${code}`;
+  }
+  async revokeInviteLink(o: string, c: string, g: string) {
+    const code = await this.adminOp(o, c, g, s => s.groupRevokeInvite(g));
+    if (!code) throw new Error("not_admin: WhatsApp didn't return a new invite link — the number must be a group admin.");
+    return `https://chat.whatsapp.com/${code}`;
+  }
+  async leaveGroup(o: string, c: string, g: string) { const sock = await this.sock(o, c); await this.paced(c, () => sock.groupLeave(g)); }
 
   // ---------- extras used by routes ----------
 
