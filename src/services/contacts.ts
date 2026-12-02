@@ -55,7 +55,7 @@ export function startMemberSync(orgId: string, getInfo: (g: any) => Promise<{ me
   syncs.set(orgId, st);
   (async () => {
     const groups = await db("wa_groups").join("whatsapp_connections as c", "wa_groups.connection_id", "c.id")
-      .where({ "wa_groups.organization_id": orgId, "wa_groups.selected": true, "c.status": "CONNECTED" }).whereNull("wa_groups.left_at").select("wa_groups.*");
+      .where({ "wa_groups.organization_id": orgId, "wa_groups.selected": true, "wa_groups.kind": "group", "c.status": "CONNECTED" }).whereNull("wa_groups.left_at").select("wa_groups.*");
     st.total = groups.length;
     for (const g of groups) {
       try { const info = await getInfo(g); st.contacts += await syncGroupMembers(orgId, g.id, info.members);

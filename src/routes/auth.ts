@@ -14,7 +14,7 @@ const profile = (u: any) => ({ avatarUrl: u.avatar_url || null, phone: u.phone |
 /** Onboarding = org has a CONNECTED WhatsApp connection AND at least 1 selected group. Drives wizard vs dashboard routing. */
 export const onboardingState = async (organizationId: string) => {
   const conn = await db("whatsapp_connections").where({ organization_id: organizationId, status: "CONNECTED" }).first();
-  const sel = await db("wa_groups").where({ organization_id: organizationId, selected: true }).count<{ count: string }>("id as count").first();
+  const sel = await db("wa_groups").where({ organization_id: organizationId, selected: true, kind: "group" }).count<{ count: string }>("id as count").first();
   const selectedGroups = Number(sel?.count || 0);
   const whatsappConnected = !!conn;
   return { whatsappConnected, selectedGroups, onboardingCompleted: whatsappConnected && selectedGroups >= 1 };

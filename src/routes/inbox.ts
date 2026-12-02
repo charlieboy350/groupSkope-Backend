@@ -1,6 +1,10 @@
 import { Router, Response } from "express";
 import { db, newId } from "../lib/db";
-import { requireAuth, AuthRequest } from "../middleware/auth";
+import { requireAuth, AuthRequest, requireCanSend } from "../middleware/auth";
+import { getWhatsAppProvider } from "../services/whatsapp";
+import { sendGroupMessage, SendError } from "../services/sendMessage";
+import { upsertContact } from "../services/contacts";
+import { toWaJid, phoneDigits } from "../services/whatsapp/groupUtils";
 
 /** Inbox tools: private notes, flagged ("needs reply") messages, quick replies, and the waiting-for-reply summary. */
 export const inboxRouter = Router(); inboxRouter.use(requireAuth);
@@ -95,4 +99,39 @@ inboxRouter.delete("/templates/:id", async (req: AuthRequest, res) => {
   const t = await db("reply_templates").where({ id: req.params.id, organization_id: req.user!.organizationId }).first(); if (!t) return res.status(404).json({ error: "Quick reply not found." });
   if (t.created_by_id !== req.user!.id && !isAdmin(req)) return res.status(403).json({ error: "Only its author or an admin can delete this quick reply." });
   await db("reply_templates").where({ id: t.id }).del(); res.status(204).end();
+});
+
+// ── Start a 1:1 chat with a phone number (optionally sending the first message) ──
+inboxRouter.post("/direct", requireCanSend, async (req: AuthRequest, res) => {
+  const orgId = req.user!.organizationId; const b = req.body ?? {};
+  const digits = phoneDigits(String(b.phone || ""));
+  if (digits.length < 8 || digits.length > 15) return res.status(400).json({ code: "invalid_phone", error: "Enter the number with its country code, e.g. +92 300 1234567." });
+  const conn = b.connectionId
+    ? await db("whatsapp_connections").where({ id: String(b.connectionId), organization_id: orgId, status: "CONNECTED" }).first()
+    : await db("whatsapp_connections").where({ organization_id: orgId, status: "CONNECTED", direct_chats: true }).orderBy("created_at").first();
+  if (!conn) return res.status(404).json({ code: "number_not_found", error: "Pick a connected WhatsApp number." });
+  if (!conn.direct_chats) return res.status(400).json({ code: "direct_chats_off", error: "1:1 chats are switched off for this number. An owner or admin can turn them on in WhatsApp numbers." });
+  // Already chatting with them on this number?
+  const phoneJid = toWaJid(digits);
+  let chat = await db("wa_groups").where({ organization_id: orgId, connection_id: conn.id, kind: "direct" })
+    .where(w => w.where("wa_group_id", phoneJid).orWhereIn("contact_id", db("contacts").where({ organization_id: orgId, wa_id: phoneJid }).select("id"))).first();
+  if (!chat) {
+    let jid: string | null;
+    try { jid = await getWhatsAppProvider().checkNumber(orgId, conn.id, digits); }
+    catch (e: any) { const m = String(e?.message || e); return res.status(m.startsWith("not_connected_yet") ? 409 : 502).json({ code: "lookup_failed", error: m.replace(/^\w+:\s*/, "") }); }
+    if (!jid) return res.status(404).json({ code: "not_on_whatsapp", error: `+${digits} isn't on WhatsApp.` });
+    const name = String(b.name || "").trim().slice(0, 120) || null;
+    const contactId = await upsertContact(orgId, phoneJid, { name });
+    const id = newId();
+    await db("wa_groups").insert({ id, organization_id: orgId, connection_id: conn.id, wa_group_id: jid, kind: "direct", name: name || `+${digits}`,
+      participant_count: 1, selected: true, contact_id: contactId }).onConflict(["connection_id", "wa_group_id"]).merge({ selected: true, left_at: null, updated_at: new Date() });
+    chat = await db("wa_groups").where({ connection_id: conn.id, wa_group_id: jid }).first();
+    if (contactId) await db("contact_groups").insert({ contact_id: contactId, group_id: chat.id, organization_id: orgId }).onConflict(["contact_id", "group_id"]).ignore();
+  }
+  let message = null;
+  if (String(b.body || "").trim()) {
+    try { message = (await sendGroupMessage(orgId, chat.id, String(b.body), { source: "app", userId: req.user!.id })).message; }
+    catch (e) { if (e instanceof SendError) return res.status(e.status).json({ code: e.code, error: e.message, chatId: chat.id }); throw e; }
+  }
+  res.status(201).json({ chat: { id: chat.id, name: chat.name, kind: "direct", connectionId: chat.connection_id }, message });
 });

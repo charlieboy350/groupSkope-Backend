@@ -1,7 +1,7 @@
 /** Shapes used by the public API (/api/v1) and webhook payloads. Changing a field here changes the public contract. */
 /** The message shape used by the public API and webhooks. */
 export const publicMessage = (m: any, g?: any) => ({
-  id: m.id, groupId: m.group_id, groupName: g?.name ?? m.group_name ?? null, direction: m.direction, body: m.body,
+  id: m.id, groupId: m.group_id, groupName: g?.name ?? m.group_name ?? null, chatType: m.is_group === false ? "direct" : "group", direction: m.direction, body: m.body,
   senderName: m.sender_name, senderWaId: m.sender_wa_id || null, waMessageId: m.wa_message_id || null,
   media: m.media_type ? { type: m.media_type, mime: m.media_mime || null, name: m.media_name || null } : null,
   labels: Array.isArray(m.labels) ? m.labels : [], createdAt: m.created_at });

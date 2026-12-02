@@ -11,6 +11,9 @@ campaignsRouter.get("/", async (req: AuthRequest, res) => {
 campaignsRouter.post("/", requireCanSend, async (req: AuthRequest, res) => {
   const { title, body, groupIds, scheduledAt, throttlePerMinute } = req.body ?? {};
   if (!title || !body || !Array.isArray(groupIds) || !groupIds.length) return res.status(400).json({ error: "title, body, groupIds[] required" });
+  const ids = [...new Set(groupIds.map(String))];
+  const own = await db("wa_groups").where({ organization_id: req.user!.organizationId, kind: "group", selected: true }).whereNull("left_at").whereIn("id", ids).pluck("id");
+  if (own.length !== ids.length) return res.status(400).json({ error: "invalid_groups", detail: "Pick only selected groups of this workspace." });
   // Free trial: a few campaigns only.
   const ent = await getEntitlements(req.user!.organizationId);
   if (ent.maxCampaigns !== null) {
@@ -23,7 +26,7 @@ campaignsRouter.post("/", requireCanSend, async (req: AuthRequest, res) => {
   const c = { id: newId(), organization_id: req.user!.organizationId, created_by_id: req.user!.id, title, body,
     scheduled_at: when, status: when ? "SCHEDULED" : "DRAFT", throttle_per_minute: throttlePerMinute || 20 };
   await db.transaction(async trx => { await trx("campaigns").insert(c);
-    await trx("campaign_deliveries").insert(groupIds.map((groupId: string) => ({ id: newId(), campaign_id: c.id, group_id: groupId }))); });
+    await trx("campaign_deliveries").insert(ids.map((groupId: string) => ({ id: newId(), campaign_id: c.id, group_id: groupId }))); });
   if (!scheduledAt && process.env.WHATSAPP_PROVIDER !== "disabled") processCampaign(c.id).catch(() => {}); // send-now: in-process queue (server only)
   res.status(201).json(c);
 });

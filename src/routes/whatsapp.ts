@@ -1,3 +1,4 @@
+import { clearDirectChatsCache } from "../services/whatsapp/BaileysProvider";
 import { Router } from "express"; import { db, newId } from "../lib/db"; import { requireAuth, AuthRequest } from "../middleware/auth";
 import { getWhatsAppProvider } from "../services/whatsapp";
 
@@ -45,10 +46,12 @@ async function liveStatus(orgId: string, row: any) {
 
 async function numberDTO(orgId: string, row: any) {
   const [ls, counts] = await Promise.all([liveStatus(orgId, row),
-    db("wa_groups").where({ organization_id: orgId, connection_id: row.id })
-      .select(db.raw("count(*)::int as total"), db.raw("count(*) filter (where selected)::int as selected")).first()]);
+    db("wa_groups").where({ organization_id: orgId, connection_id: row.id }).whereNull("left_at")
+      .select(db.raw("count(*) filter (where kind = 'group')::int as total"), db.raw("count(*) filter (where selected and kind = 'group')::int as selected"),
+        db.raw("count(*) filter (where kind = 'direct')::int as direct")).first()]);
   return { id: row.id, label: row.label || null, phoneNumber: ls.live?.phoneNumber || row.phone_number || null, status: ls.status,
-    groups: { total: (counts as any)?.total || 0, selected: (counts as any)?.selected || 0 }, createdAt: row.created_at, lastSyncedAt: row.last_synced_at };
+    groups: { total: (counts as any)?.total || 0, selected: (counts as any)?.selected || 0 },
+    directChats: !!row.direct_chats, directChatCount: (counts as any)?.direct || 0, createdAt: row.created_at, lastSyncedAt: row.last_synced_at };
 }
 
 whatsappRouter.get("/numbers", async (req: AuthRequest, res) => {
@@ -76,7 +79,17 @@ whatsappRouter.post("/numbers", async (req: AuthRequest, res) => {
 whatsappRouter.patch("/numbers/:id", async (req: AuthRequest, res) => {
   const orgId = req.user!.organizationId; const row = await findNumber(orgId, req.params.id);
   if (!row) return res.status(404).json({ error: "number_not_found" });
-  await conns().where({ id: row.id }).update({ label: String(req.body?.label || "").trim().slice(0, 40) || null, updated_at: new Date() });
+  const patch: any = { updated_at: new Date() };
+  if (req.body?.label !== undefined) patch.label = String(req.body.label || "").trim().slice(0, 40) || null;
+  if (req.body?.directChats !== undefined) {
+    // Capturing 1:1 chats can include personal conversations: owners and admins decide.
+    if (!["OWNER", "ADMIN", "PLATFORM_ADMIN"].includes(req.user!.role)) return res.status(403).json({ error: "forbidden", detail: "Only workspace owners and admins can turn 1:1 chats on or off." });
+    const on = !!req.body.directChats; patch.direct_chats = on;
+    // Off: hide existing 1:1 chats from the inbox (history is kept); on: show them again.
+    await db("wa_groups").where({ organization_id: orgId, connection_id: row.id, kind: "direct" }).whereNull("left_at").update({ selected: on, updated_at: new Date() });
+    clearDirectChatsCache(row.id);
+  }
+  await conns().where({ id: row.id }).update(patch);
   res.json(await numberDTO(orgId, await findNumber(orgId, row.id)));
 });
 
@@ -114,7 +127,7 @@ async function syncGroups(orgId: string, connectionId: string) {
       wa_group_id: g.waGroupId, name: g.name, participant_count: g.participantCount })
     .onConflict(["connection_id", "wa_group_id"]).merge({ name: g.name, participant_count: g.participantCount, left_at: null, updated_at: new Date() });
   // Groups this number is no longer in (left or removed on the phone): hide them, keep their history.
-  await db("wa_groups").where({ organization_id: orgId, connection_id: connectionId }).whereNull("left_at")
+  await db("wa_groups").where({ organization_id: orgId, connection_id: connectionId, kind: "group" }).whereNull("left_at")
     .whereNotIn("wa_group_id", discovered.map(g => g.waGroupId)).update({ left_at: new Date(), selected: false, updated_at: new Date() });
   await conns().where({ id: connectionId }).update({ last_synced_at: new Date(), updated_at: new Date() });
   return discovered.length;

@@ -15,9 +15,9 @@ const dto = (c: any) => ({ id: c.id, name: c.name || null, phone: c.phone || nul
 function listQuery(orgId: string, q: any) {
   const query = db("contacts as c").where("c.organization_id", orgId)
     .select("c.*",
-      db.raw(`(SELECT count(*) FROM contact_groups cg JOIN wa_groups g ON g.id = cg.group_id AND g.left_at IS NULL WHERE cg.contact_id = c.id)::int AS group_count`),
+      db.raw(`(SELECT count(*) FROM contact_groups cg JOIN wa_groups g ON g.id = cg.group_id AND g.left_at IS NULL AND g.kind = 'group' WHERE cg.contact_id = c.id)::int AS group_count`),
       db.raw(`(SELECT count(*) FROM messages m WHERE m.organization_id = c.organization_id AND m.contact_id = c.id)::int AS message_count`),
-      db.raw(`(SELECT array_agg(g.name ORDER BY g.name) FROM (SELECT g.name FROM contact_groups cg JOIN wa_groups g ON g.id = cg.group_id AND g.left_at IS NULL WHERE cg.contact_id = c.id ORDER BY g.name LIMIT 5) g) AS group_names`));
+      db.raw(`(SELECT array_agg(g.name ORDER BY g.name) FROM (SELECT g.name FROM contact_groups cg JOIN wa_groups g ON g.id = cg.group_id AND g.left_at IS NULL AND g.kind = 'group' WHERE cg.contact_id = c.id ORDER BY g.name LIMIT 5) g) AS group_names`));
   const term = String(q.q || "").trim();
   if (term) { const digits = term.replace(/\D/g, "");
     query.where(w => { w.whereILike("c.name", `%${term}%`); if (digits.length >= 3) w.orWhere("c.phone", "like", `%${digits}%`); }); }
@@ -63,7 +63,7 @@ contactsRouter.get("/:id", async (req: AuthRequest, res) => {
   if (!c) return res.status(404).json({ error: "Contact not found." });
   const [groups, messages, tickets] = await Promise.all([
     db("contact_groups as cg").join("wa_groups as g", "g.id", "cg.group_id").where({ "cg.contact_id": c.id, "g.organization_id": orgId }).whereNull("g.left_at")
-      .select("g.id", "g.name", "g.selected", "g.participant_count", "cg.role").orderBy("g.name"),
+      .select("g.id", "g.name", "g.selected", "g.participant_count", "g.kind", "cg.role").orderBy("g.kind").orderBy("g.name"),
     db("messages as m").leftJoin("wa_groups as g", function () { this.on("g.id", "m.group_id").andOn("g.organization_id", "m.organization_id"); })
       .where({ "m.organization_id": orgId, "m.contact_id": c.id }).orderBy("m.created_at", "desc").limit(30)
       .select("m.id", "m.body", "m.created_at", "m.media_type", "g.id as group_id", "g.name as group_name"),

@@ -6,7 +6,10 @@ export interface WhatsAppProvider extends GroupAdmin {
   createSession(orgId: string, connectionId: string): Promise<{ qrPayload: string }>;
   confirmScan(orgId: string, connectionId: string): Promise<{ phoneNumber: string }>;
   listGroups(orgId: string, connectionId: string): Promise<DiscoveredGroup[]>;
+  /** Send text to a chat: a group (…@g.us) or a person (…@s.whatsapp.net / …@lid). */
   sendToGroup(orgId: string, connectionId: string, waGroupId: string, body: string): Promise<{ waMessageId: string }>;
+  /** A phone number's WhatsApp id, or null if it isn't on WhatsApp (to start a 1:1 chat). */
+  checkNumber(orgId: string, connectionId: string, phone: string): Promise<string | null>;
 }
 
 // ── Group management ────────────────────────────────────────────────────────

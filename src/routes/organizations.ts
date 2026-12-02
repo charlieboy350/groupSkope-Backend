@@ -10,7 +10,7 @@ orgRouter.get("/me", async (req: AuthRequest, res) => {
 });
 orgRouter.get("/stats", async (req: AuthRequest, res) => {
   const o = req.user!.organizationId; const count = async (q: any) => Number((await q.count("* as c").first())?.c || 0);
-  res.json({ selectedGroups: await count(db("wa_groups").where({ organization_id: o, selected: true })),
+  res.json({ selectedGroups: await count(db("wa_groups").where({ organization_id: o, selected: true, kind: "group" })),
     messages: await count(db("messages").where({ organization_id: o })),
     openTickets: await count(db("tickets").where({ organization_id: o, status: "OPEN" })),
     campaigns: await count(db("campaigns").where({ organization_id: o })) });

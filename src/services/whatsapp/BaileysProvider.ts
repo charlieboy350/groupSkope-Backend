@@ -71,6 +71,18 @@ const inflight = new Map<string, Promise<{ ref: string; mime: string; name: stri
 /** WA_DEBUG=1 in apps/api/.env logs why each WhatsApp message was stored or skipped. */
 const debug = (orgId: string, line: string) => { if (process.env.WA_DEBUG) console.log(`[wa ${orgId.slice(0, 8)}] ${line}`); };
 
+/** Is 1:1 chat capture on for this number? Cached briefly; the toggle clears it (clearDirectChatsCache). */
+const directOn = new Map<string, { on: boolean; at: number }>();
+export const clearDirectChatsCache = (connectionId: string) => directOn.delete(connectionId);
+async function directChatsEnabled(connectionId: string): Promise<boolean> {
+  const c = directOn.get(connectionId); if (c && Date.now() - c.at < 30_000) return c.on;
+  const row = await db("whatsapp_connections").where({ id: connectionId }).first("direct_chats").catch(() => null);
+  const on = !!row?.direct_chats; directOn.set(connectionId, { on, at: Date.now() }); return on;
+}
+/** A person's chat (not a group, broadcast, channel or status). */
+export const isDirectJid = (jid: string) => jid.endsWith("@s.whatsapp.net") || jid.endsWith("@lid");
+const looksLikePhone = (name: string) => /^\+?[\d\s-]+$/.test(name || "");
+
 const orgNames = new Map<string, { name: string; at: number }>();
 export async function orgName(orgId: string): Promise<string> {
   const c = orgNames.get(orgId); if (c && Date.now() - c.at < 60_000) return c.name;
@@ -260,11 +272,11 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
 
       // Recent history WhatsApp pushes right after linking — keep the group messages so the inbox isn't empty.
       sock.ev.on("messaging-history.set", async ({ messages }) => {
-        const groupMsgs = (messages || []).filter(m => m.key?.remoteJid?.endsWith("@g.us"));
-        debug(s.orgId, `history batch: ${groupMsgs.length} group messages of ${messages?.length || 0}`);
-        for (const msg of groupMsgs) {
+        const chatMsgs = (messages || []).filter(m => { const j = m.key?.remoteJid || ""; return j.endsWith("@g.us") || isDirectJid(j); });
+        debug(s.orgId, `history batch: ${chatMsgs.length} chat messages of ${messages?.length || 0}`);
+        for (const msg of chatMsgs) {
           const r = await this.storeMessage(s, msg, false).catch(() => "error");
-          if (r === "no_group" && s.pendingHistory.length < 5000) s.pendingHistory.push(msg);
+          if (r === "no_group" && msg.key?.remoteJid?.endsWith("@g.us") && s.pendingHistory.length < 5000) s.pendingHistory.push(msg);
         }
       });
     } finally {
@@ -291,7 +303,10 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
   private async storeMessage(s: WASession, msg: WAMessage, live: boolean): Promise<string> {
     const orgId = s.orgId;
     const jid = msg.key?.remoteJid;
-    if (!jid || !jid.endsWith("@g.us")) return "not_group"; // DMs, status@broadcast, newsletters
+    if (!jid) return "no_jid";
+    const direct = isDirectJid(jid);
+    if (!direct && !jid.endsWith("@g.us")) return "not_chat"; // status@broadcast, newsletters, broadcast lists
+    if (direct && !(await directChatsEnabled(s.connectionId))) return "direct_off"; // 1:1 chats only when switched on for this number
     const content: any = normalizeMessageContent(msg.message); // unwraps ephemeral / view-once / edited / doc-with-caption
     if (!content) { debug(orgId, `skip ${jid}: no content (stub=${msg.messageStubType ?? "-"} ${JSON.stringify(msg.messageStubParameters || [])})`); return "no_content"; }
     // The team reacted from the phone (🎫 → ticket, ✅ → resolve). Only live reactions, so a history sync never replays them.
@@ -303,8 +318,9 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
     }
     const body = extractBody(content);
     if (!body) { debug(orgId, `skip ${jid}: unsupported type ${Object.keys(content).join(",")}`); return "no_body"; }
-    const group = await db("wa_groups").where({ organization_id: orgId, connection_id: s.connectionId, wa_group_id: jid }).first();
-    if (!group) { debug(orgId, `skip ${jid}: group not synced`); return "no_group"; }
+    const group = direct ? await this.directChat(s, msg, jid)
+      : await db("wa_groups").where({ organization_id: orgId, connection_id: s.connectionId, wa_group_id: jid }).first();
+    if (!group) { debug(orgId, `skip ${jid}: ${direct ? "own chat" : "group not synced"}`); return "no_group"; }
     const waMessageId = msg.key.id || null;
     if (waMessageId && await db("messages").where({ organization_id: orgId, wa_message_id: waMessageId }).first()) return "duplicate";
     const fromMe = !!msg.key.fromMe;
@@ -314,12 +330,13 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
       id: newId(), organization_id: orgId, group_id: group.id, direction: fromMe ? "OUTBOUND" : "INBOUND", body,
       // Outbound = the business speaking: label it with the company name entered at registration.
       sender_name: fromMe ? await orgName(orgId) : (msg.pushName || null),
-      sender_wa_id: (msg.key as any).participant || (msg as any).participant || jid,
-      wa_message_id: waMessageId, is_group: true, created_at: createdAt, updated_at: createdAt,
+      sender_wa_id: direct ? (group.peer_jid || jid) : ((msg.key as any).participant || (msg as any).participant || jid),
+      wa_message_id: waMessageId, is_group: !direct, created_at: createdAt, updated_at: createdAt,
       ...mediaColumns(msg, content),
     };
     // Directory: the sender becomes a contact (and a member of this group).
     if (!fromMe) (row as any).contact_id = await recordSender(orgId, group.id, row.sender_wa_id, row.sender_name, createdAt).catch(() => null);
+    if (direct && (row as any).contact_id && !group.contact_id) await db("wa_groups").where({ id: group.id }).update({ contact_id: (row as any).contact_id });
     await db("messages").insert(row);
     // A reply sent from the phone answers flagged messages in this group, like a reply from groupSkope does.
     if (fromMe && live) await db("messages").where({ organization_id: orgId, group_id: group.id }).whereNotNull("flagged_at").where("created_at", "<=", createdAt).update({ flagged_at: null, flagged_by_id: null });
@@ -336,10 +353,52 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
         }
       })
       .catch(e => debug(orgId, `media prefetch failed: ${e?.message || e}`));
-    debug(orgId, `stored ${row.direction} ${live ? "live" : "history"} in "${group.name}"${group.selected ? "" : " (group not selected)"}`);
+    if (direct && live) await db("wa_groups").where({ id: group.id }).update({ updated_at: new Date() });
+    debug(orgId, `stored ${row.direction} ${live ? "live" : "history"} in "${group.name}"${direct ? " (1:1)" : ""}${group.selected ? "" : " (not selected)"}`);
     // Automations / AI robot only react to fresh inbound messages, never to history or our own messages.
     if (live && !fromMe) { try { const { evaluateMessage } = await import("../automationEngine"); evaluateMessage(orgId, row.id).catch(() => {}); } catch { /* best-effort */ } }
     return "stored";
+  }
+
+  /**
+   * The chat row for a 1:1 conversation, created on its first message. Named after the person (their WhatsApp name once
+   * they write, else their number). Returns null for the number's own "message yourself" chat.
+   */
+  private async directChat(s: WASession, msg: WAMessage, jid: string): Promise<any | null> {
+    const orgId = s.orgId; const fromMe = !!msg.key.fromMe;
+    const user = jid.split("@")[0].split(":")[0];
+    const me = s.socket?.user; const mine = [me?.id, (me as any)?.lid].filter(Boolean).map((j: any) => String(j).split("@")[0].split(":")[0]);
+    if (mine.includes(user)) return null;
+    // WhatsApp may address a person by a private @lid id; their phone-number id rides along on newer messages.
+    const alt = [(msg.key as any).senderPn, (msg.key as any).remoteJidAlt, (msg.key as any).participantPn].find((j: any) => typeof j === "string" && j.endsWith("@s.whatsapp.net"));
+    const peer = jid.endsWith("@s.whatsapp.net") ? jid : (alt || jid);
+    const phone = peer.endsWith("@s.whatsapp.net") ? "+" + peer.split("@")[0].split(":")[0] : null;
+    const pushName = !fromMe ? (msg.pushName || "").trim() : "";
+    let row = await db("wa_groups").where({ organization_id: orgId, connection_id: s.connectionId, wa_group_id: jid }).first();
+    if (!row && phone && jid.endsWith("@lid")) // started from groupSkope by number, now replying from their @lid id
+      row = await db("wa_groups").where({ organization_id: orgId, connection_id: s.connectionId, wa_group_id: peer, kind: "direct" }).first();
+    if (!row) {
+      const id = newId();
+      await db("wa_groups").insert({ id, organization_id: orgId, connection_id: s.connectionId, wa_group_id: jid, kind: "direct",
+        name: (pushName || phone || user).slice(0, 255), participant_count: 1, selected: true })
+        .onConflict(["connection_id", "wa_group_id"]).ignore();
+      row = await db("wa_groups").where({ connection_id: s.connectionId, wa_group_id: jid }).first();
+    } else {
+      const patch: any = {};
+      if (pushName && looksLikePhone(row.name) ) patch.name = pushName.slice(0, 255); // learn their name once they write
+      if (!row.selected && !row.left_at) patch.selected = true; // e.g. after the number was re-linked
+      if (Object.keys(patch).length) { await db("wa_groups").where({ id: row.id }).update({ ...patch, updated_at: new Date() }); row = { ...row, ...patch }; }
+    }
+    return row ? { ...row, peer_jid: peer } : null;
+  }
+
+  /** WhatsApp id for a phone number, or null if it isn't on WhatsApp. */
+  async checkNumber(orgId: string, connectionId: string, phone: string): Promise<string | null> {
+    const sock = await this.sock(orgId, connectionId);
+    const jid = toWaJid(phone);
+    const r: any[] = (await (sock as any).onWhatsApp(jid)) || [];
+    const hit = r.find(x => x?.exists);
+    return hit ? String(hit.jid || jid) : null;
   }
 
   /** Stored file for a message's media (S3 or local disk): served from storage, else downloaded + decrypted from WhatsApp and stored. */

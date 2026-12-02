@@ -29,7 +29,7 @@ billingRouter.get("/overview", async (req: AuthRequest, res) => {
   const monthStart = new Date(); monthStart.setDate(1); monthStart.setHours(0, 0, 0, 0);
   const count = async (q: any) => Number((await q.count("* as c").first())?.c || 0);
   const [selectedGroups, messagesThisMonth, campaignsThisMonth, seats, events] = await Promise.all([
-    count(db("wa_groups").where({ organization_id: o, selected: true })),
+    count(db("wa_groups").where({ organization_id: o, selected: true, kind: "group" })),
     count(db("messages").where({ organization_id: o }).where("created_at", ">=", monthStart)),
     count(db("campaigns").where({ organization_id: o }).where("created_at", ">=", monthStart)),
     count(db("users").where({ organization_id: o })),

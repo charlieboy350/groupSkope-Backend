@@ -15,23 +15,25 @@ groupsRouter.get("/", async (req: AuthRequest, res) => {
     .where({ "wa_groups.organization_id": req.user!.organizationId }).whereNot("c.status", "DISCONNECTED").whereNull("wa_groups.left_at")
     .select("wa_groups.*", "c.id as number_id", "c.label as number_label", "c.phone_number as number_phone").orderBy("wa_groups.name");
   if (req.query.connectionId) q = q.where("wa_groups.connection_id", String(req.query.connectionId));
+  if (req.query.include !== "direct") q = q.where("wa_groups.kind", "group"); // the inbox also lists 1:1 chats
   res.json((await q).map(groupDTO));
 });
 /** Trial workspaces may only have TRIAL_MAX_GROUPS selected groups. */
 async function canSelectAnother(orgId: string) {
   const ent = await getEntitlements(orgId);
   if (ent.maxGroups === null) return { ok: true, ent };
-  const n = Number((await db("wa_groups").where({ organization_id: orgId, selected: true }).whereNull("left_at").count<{ c: string }[]>("id as c"))[0].c);
+  const n = Number((await db("wa_groups").where({ organization_id: orgId, selected: true, kind: "group" }).whereNull("left_at").count<{ c: string }[]>("id as c"))[0].c);
   return { ok: n < ent.maxGroups, ent };
 }
 groupsRouter.patch("/:id/select", async (req: AuthRequest, res) => {
   const orgId = req.user!.organizationId;
   if (req.body?.selected) {
-    const g = await db("wa_groups").where({ id: req.params.id, organization_id: orgId }).first();
+    const g = await db("wa_groups").where({ id: req.params.id, organization_id: orgId, kind: "group" }).first();
     const { ok, ent } = await canSelectAnother(orgId);
     if (g && !g.selected && !ok) return res.status(402).json(groupLimitBlock(ent));
   }
-  await db("wa_groups").where({ id: req.params.id, organization_id: orgId }).update({ selected: !!req.body?.selected, updated_at: new Date() });
+  const n = await db("wa_groups").where({ id: req.params.id, organization_id: orgId, kind: "group" }).update({ selected: !!req.body?.selected, updated_at: new Date() });
+  if (!n) return res.status(404).json({ error: "group_not_found" });
   res.json(groupDTO(await db("wa_groups").where({ id: req.params.id, organization_id: orgId }).first())); // only selected groups feed inbox/campaigns
 });
 
@@ -53,7 +55,7 @@ const DISAPPEARING = [0, 86400, 604800, 7776000]; // off, 24 h, 7 days, 90 days
 /** The group row plus its number, only if that number is still linked. */
 async function findGroup(orgId: string, id: string) {
   return db("wa_groups").join("whatsapp_connections as c", "wa_groups.connection_id", "c.id")
-    .where({ "wa_groups.id": id, "wa_groups.organization_id": orgId }).whereNull("wa_groups.left_at").whereNot("c.status", "DISCONNECTED")
+    .where({ "wa_groups.id": id, "wa_groups.organization_id": orgId, "wa_groups.kind": "group" }).whereNull("wa_groups.left_at").whereNot("c.status", "DISCONNECTED")
     .select("wa_groups.*", "c.status as number_status").first();
 }
 /** Keep our copy of the name / member count in step with WhatsApp. */

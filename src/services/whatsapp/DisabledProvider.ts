@@ -8,6 +8,7 @@ export class DisabledWhatsAppProvider implements WhatsAppProvider {
   async confirmScan(): Promise<{ phoneNumber: string }> { throw new Error(NO); }
   async listGroups(): Promise<never[]> { throw new Error(NO); }
   async sendToGroup(): Promise<{ waMessageId: string }> { throw new Error(NO); }
+  async checkNumber(): Promise<string | null> { throw new Error(NO); }
   async getGroupInfo(): Promise<never> { throw new Error(NO); }
   async createGroup(): Promise<never> { throw new Error(NO); }
   async updateParticipants(): Promise<never> { throw new Error(NO); }
