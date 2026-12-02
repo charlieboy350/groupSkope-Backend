@@ -53,7 +53,7 @@ export async function candidates(orgId: string, s: AssignmentSettings) {
       db.raw(`(SELECT count(*) FROM wa_groups g WHERE g.organization_id = u.organization_id AND g.assignee_id = u.id AND g.selected AND g.left_at IS NULL
         AND EXISTS (SELECT 1 FROM messages m WHERE m.organization_id = g.organization_id AND m.group_id = g.id AND m.direction = 'INBOUND'
           AND m.created_at > now() - interval '14 days'
-          AND m.created_at > COALESCE((SELECT max(o.created_at) FROM messages o WHERE o.organization_id = g.organization_id AND o.group_id = g.id AND o.direction = 'OUTBOUND'), 'epoch'))
+          AND m.created_at > COALESCE((SELECT max(o.created_at) FROM messages o WHERE o.organization_id = g.organization_id AND o.group_id = g.id AND o.direction = 'OUTBOUND' AND NOT ('away' = ANY(o.labels))), 'epoch'))
       )::int AS waiting`),
       db.raw(`(SELECT count(*) FROM tickets t WHERE t.organization_id = u.organization_id AND t.assignee_id = u.id AND t.status IN ('OPEN','IN_PROGRESS'))::int AS open_tickets`));
   if (s.members) q.whereIn("u.id", s.members);

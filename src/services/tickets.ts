@@ -6,6 +6,7 @@ import { publicTicket } from "./publicDTO";
 import { sendGroupMessage } from "./sendMessage";
 import { sendSafe, slaBreachEmail, appUrl } from "./mailer";
 import { ticketAssigneeFor } from "./assignment";
+import { getHours, addBusinessHours } from "./businessHours";
 import type { TicketStatus, TicketPriority } from "../shared";
 
 /**
@@ -71,12 +72,15 @@ export async function createTicket(orgId: string, t: NewTicket) {
   const hours = t.slaHours ?? settings.slaHours[priority];
   // Nobody chosen: the owner of the chat it came from (see assignment settings).
   const assigneeId = t.assigneeId || await ticketAssigneeFor(orgId, t.messageId).catch(() => null);
+  // SLA clock: with business hours on, only open hours count (a 2h ticket at 17:30 on Friday is due Monday morning).
+  const bh = await getHours(orgId).catch(() => null);
+  const dueAt = () => bh?.enabled && bh.slaBusinessHours ? addBusinessHours(bh, new Date(), hours) : new Date(Date.now() + hours * 3600_000);
   let row: any;
   for (let attempt = 0; attempt < 5 && !row; attempt++) { // two tickets at once can race for a number: retry
     try {
       row = { id: newId(), organization_id: orgId, number: await nextNumber(orgId), created_by_id: t.createdById || null, message_id: t.messageId || null,
         title: t.title.slice(0, 255), description: t.description ? t.description.slice(0, 10000) : null, priority, assignee_id: assigneeId || null,
-        sla_due_at: new Date(Date.now() + hours * 3600_000), source: t.source || "app" };
+        sla_due_at: dueAt(), source: t.source || "app" };
       await db("tickets").insert(row);
     } catch (e: any) { if (e?.code !== "23505" || attempt === 4) throw e; row = null; }
   }

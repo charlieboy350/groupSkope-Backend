@@ -5,6 +5,7 @@ import { getWhatsAppProvider } from "../services/whatsapp";
 import { sendGroupMessage, SendError } from "../services/sendMessage";
 import { upsertContact } from "../services/contacts";
 import { getAssignmentSettings, saveAssignmentSettings, candidates, assignChat } from "../services/assignment";
+import { getHours, saveHours, isOpen, closesAt, nextOpening, describeOpening, HoursSettings } from "../services/businessHours";
 import { toWaJid, phoneDigits } from "../services/whatsapp/groupUtils";
 
 /** Inbox tools: private notes, flagged ("needs reply") messages, quick replies, and the waiting-for-reply summary. */
@@ -56,7 +57,7 @@ inboxRouter.get("/summary", async (req: AuthRequest, res) => {
   const orgId = req.user!.organizationId;
   const rows = (await db.raw(`
     WITH last_out AS (
-      SELECT group_id, max(created_at) AS at FROM messages WHERE organization_id = ? AND direction = 'OUTBOUND' AND group_id IS NOT NULL GROUP BY group_id)
+      SELECT group_id, max(created_at) AS at FROM messages WHERE organization_id = ? AND direction = 'OUTBOUND' AND group_id IS NOT NULL AND NOT ('away' = ANY(labels)) GROUP BY group_id) -- an away message doesn't answer anyone
     SELECT g.id AS group_id,
       (SELECT min(m.created_at) FROM messages m WHERE m.organization_id = g.organization_id AND m.group_id = g.id AND m.direction = 'INBOUND'
          AND m.created_at > COALESCE(lo.at, 'epoch'::timestamptz) AND m.created_at > now() - interval '14 days') AS waiting_since,
@@ -173,5 +174,15 @@ inboxRouter.get("/assignment", async (req: AuthRequest, res) => {
 inboxRouter.put("/assignment", async (req: AuthRequest, res) => {
   if (!isAdmin(req)) return res.status(403).json({ error: "Only workspace owners and admins can change assignment rules." });
   try { res.json({ settings: await saveAssignmentSettings(req.user!.organizationId, req.body ?? {}) }); }
+  catch (e: any) { res.status(400).json({ error: e.message }); }
+});
+
+// ── Business hours (away message, SLA clock) ──
+const hoursStatus = (h: HoursSettings) => { const open = isOpen(h); const now = new Date();
+  return { open, closesAt: open ? closesAt(h, now) : null, opensAt: open ? null : nextOpening(h, now), opensText: open ? null : describeOpening(h, nextOpening(h, now), now) }; };
+inboxRouter.get("/hours", async (req: AuthRequest, res) => { const h = await getHours(req.user!.organizationId); res.json({ settings: h, status: hoursStatus(h) }); });
+inboxRouter.put("/hours", async (req: AuthRequest, res) => {
+  if (!isAdmin(req)) return res.status(403).json({ error: "Only workspace owners and admins can change business hours." });
+  try { const h = await saveHours(req.user!.organizationId, req.body ?? {}); res.json({ settings: h, status: hoursStatus(h) }); }
   catch (e: any) { res.status(400).json({ error: e.message }); }
 });

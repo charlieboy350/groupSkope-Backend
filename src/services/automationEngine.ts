@@ -4,7 +4,7 @@ import { getEntitlements } from "./access";
 import { getAiAgent, aiLive } from "./ai/AiAgent";
 import { canSpend, chargeAi } from "./wallet";
 import { getWhatsAppProvider } from "./whatsapp";
-import { createTicket as newTicket, PRIORITIES } from "./tickets"; import { autoAssignChat } from "./assignment"; import type { TicketPriority } from "../shared";
+import { createTicket as newTicket, PRIORITIES } from "./tickets"; import { autoAssignChat } from "./assignment"; import { getHours, isOpen, nextOpening, describeOpening } from "./businessHours"; import type { TicketPriority } from "../shared";
 
 /**
  * Runs for every new INBOUND group message (live WhatsApp or the manual/simulated inbound route):
@@ -32,7 +32,7 @@ async function addLabels(msgId: string, add: string[]) {
 /** Send a reply into the message's WhatsApp group and record it as OUTBOUND from the company. */
 async function replyInGroup(orgId: string, group: any, businessName: string, text: string, labels: string[]) {
   const { waMessageId } = await getWhatsAppProvider().sendToGroup(orgId, group.connection_id, group.wa_group_id, text);
-  await db("messages").insert({ id: newId(), organization_id: orgId, group_id: group.id, direction: "OUTBOUND", is_group: true,
+  await db("messages").insert({ id: newId(), organization_id: orgId, group_id: group.id, direction: "OUTBOUND", is_group: group.kind !== "direct",
     body: text, sender_name: businessName, wa_message_id: waMessageId || null, labels });
 }
 
@@ -61,6 +61,23 @@ export async function evaluateMessage(organizationId: string, messageId: string)
 
   // ---- 0. team inbox: give an unowned chat to the next teammate (when auto-assignment is on) ----
   if (canSend) { const who = await autoAssignChat(organizationId, group).catch(() => null); if (who && who !== group.assignee_id) taken.push(`assigned:${who.slice(0, 8)}`); }
+
+  // ---- 0b. business hours: closed → one away message per chat (per cooldown); nothing else auto-replies to it ----
+  if (canSend) {
+    const h = await getHours(organizationId).catch(() => null);
+    const direct = group.kind === "direct";
+    if (h?.enabled && h.away.enabled && !isOpen(h) && !(h.away.scope === "groups" && direct) && !(h.away.scope === "direct" && !direct)) {
+      const recent = await db("messages").where({ organization_id: organizationId, group_id: group.id, direction: "OUTBOUND" })
+        .whereRaw("'away' = ANY(labels)").where("created_at", ">", new Date(Date.now() - h.away.cooldownHours * 3600_000)).first();
+      if (recent) taken.push("away:cooldown");
+      else {
+        const text = renderTemplate(h.away.message.replace(/\{\{\s*opens\s*\}\}/gi, describeOpening(h, nextOpening(h))),
+          { name: msg.sender_name || "there", group: group.name, business: businessName });
+        try { await replyInGroup(organizationId, group, businessName, text, ["away"]); replied = true; taken.push("away:sent"); }
+        catch (e: any) { taken.push(`away:error:${String(e?.message || e).slice(0, 80)}`); }
+      }
+    }
+  }
 
   // ---- 1. keyword rules ----
   if (can.rules) {

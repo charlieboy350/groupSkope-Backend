@@ -34,12 +34,12 @@ reportsRouter.get("/", async (req: AuthRequest, res) => {
     m AS (SELECT msg.id, msg.group_id, msg.direction, msg.created_at,
             lag(msg.direction) OVER (PARTITION BY msg.group_id ORDER BY msg.created_at) AS prev_dir
           FROM messages msg JOIN grp ON grp.id = msg.group_id
-          WHERE msg.organization_id = :o AND msg.created_at >= CAST(:since AS timestamptz) - interval '3 days'),
+          WHERE msg.organization_id = :o AND msg.created_at >= CAST(:since AS timestamptz) - interval '3 days' AND NOT ('away' = ANY(msg.labels))), -- away messages aren't replies
     conv AS (SELECT s.id, s.group_id, s.created_at, r.created_at AS replied_at, r.sent_by_id,
                EXTRACT(EPOCH FROM r.created_at - s.created_at) AS secs
              FROM m s
              LEFT JOIN LATERAL (SELECT o2.created_at, o2.sent_by_id FROM messages o2
-               WHERE o2.organization_id = :o AND o2.group_id = s.group_id AND o2.direction = 'OUTBOUND' AND o2.created_at > s.created_at
+               WHERE o2.organization_id = :o AND o2.group_id = s.group_id AND o2.direction = 'OUTBOUND' AND NOT ('away' = ANY(o2.labels)) AND o2.created_at > s.created_at
                ORDER BY o2.created_at LIMIT 1) r ON true
              WHERE s.direction = 'INBOUND' AND (s.prev_dir IS NULL OR s.prev_dir = 'OUTBOUND') AND s.created_at >= :since)`;
   const PCT = (p: number) => `percentile_cont(${p}) WITHIN GROUP (ORDER BY secs)`;
