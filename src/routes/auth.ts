@@ -3,7 +3,7 @@ import crypto from "crypto";
 import { isSandboxEmail } from "../services/paddle";
 import { TERMS_VERSION } from "../shared";
 import { sendEmail, sendSafe, welcomeEmail, resetPasswordEmail, appUrl } from "../services/mailer";
-import { isDisposableEmail, DISPOSABLE_MSG } from "../lib/disposableEmails";
+import { isDisposableEmail, DISPOSABLE_MSG, domainAcceptsMail, NO_MAIL_MSG } from "../lib/disposableEmails";
 import { sendVerification, sendVerificationSafe, confirmVerification, markVerified, RESEND_GAP_MS } from "../services/emailVerification"; import bcrypt from "bcryptjs";
 import { db, newId } from "../lib/db"; import { getEntitlements } from "../services/access"; import { signToken, requireAuth, isSuperAdmin, isSuperAdminEmail, AuthRequest, orgSuspended, SUSPENDED_MSG } from "../middleware/auth";
 export const authRouter = Router();
@@ -40,6 +40,7 @@ authRouter.post("/register", async (req, res) => {
   if (acceptTerms !== true) return res.status(400).json({ error: "Please accept the Terms of Service and Privacy Policy to create an account." });
   if (!EMAIL_RE.test(String(email).trim())) return res.status(400).json({ error: "enter a valid email" });
   if (isDisposableEmail(email)) return res.status(400).json({ error: DISPOSABLE_MSG, code: "disposable_email" });
+  if (!(await domainAcceptsMail(email))) return res.status(400).json({ error: NO_MAIL_MSG, code: "email_domain_no_mail" });
   if (await db("users").whereRaw("lower(email) = lower(?)", [String(email).trim()]).first()) return res.status(409).json({ error: "email already registered" });
   const orgId = newId();
   await db.transaction(async trx => {
@@ -90,6 +91,7 @@ authRouter.patch("/me", requireAuth, async (req: AuthRequest, res) => {
     const e = String(email).trim().toLowerCase();
     if (!EMAIL_RE.test(e)) return res.status(400).json({ error: "enter a valid email" });
     if (isDisposableEmail(e)) return res.status(400).json({ error: DISPOSABLE_MSG, code: "disposable_email" });
+    if (!(await domainAcceptsMail(e))) return res.status(400).json({ error: NO_MAIL_MSG, code: "email_domain_no_mail" });
     if (await db("users").whereRaw("lower(email) = ?", [e]).whereNot({ id: req.user!.id }).first()) return res.status(409).json({ error: "that email is already in use" });
     const cur = await db("users").where({ id: req.user!.id }).first("email");
     if (String(cur?.email || "").toLowerCase() !== e) { patch.email = e; patch.email_verified_at = null; patch.email_verify_token_hash = null; } // new address: confirm it again

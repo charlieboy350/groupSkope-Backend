@@ -1,3 +1,4 @@
+import { promises as dns } from "dns";
 /**
  * Throwaway / temporary inbox providers. Sign-ups, email changes and team invites from these are refused,
  * so a new free trial can't be made with a 10-minute address. Add more with DISPOSABLE_EMAIL_DOMAINS (comma-separated).
@@ -38,3 +39,35 @@ export function isDisposableEmail(email: string): boolean {
   return false;
 }
 export const DISPOSABLE_MSG = "Please use a permanent email address — temporary inbox services can't be used for a groupSkope account.";
+
+// ── Can this domain receive email at all? ──────────────────────────────────
+const NO_MAIL = new Set(["ENOTFOUND", "ENODATA", "NXDOMAIN"]);
+const mxCache = new Map<string, { ok: boolean; at: number }>();
+const withTimeout = <T>(p: Promise<T>, ms: number) => Promise.race([p, new Promise<never>((_, rej) => setTimeout(() => rej(Object.assign(new Error("timeout"), { code: "ETIMEOUT" })), ms))]);
+
+/**
+ * False only when DNS clearly says the domain can't take mail: it doesn't exist, has no mail server and no address,
+ * or publishes a "null MX" (RFC 7505). Slow or broken DNS lets the address through, so sign-up never breaks.
+ */
+export async function domainAcceptsMail(email: string): Promise<boolean> {
+  const domain = String(email || "").trim().toLowerCase().split("@")[1];
+  if (!domain) return false;
+  const hit = mxCache.get(domain); if (hit && Date.now() - hit.at < 3600_000) return hit.ok;
+  let ok = true;
+  try {
+    const mx = await withTimeout(dns.resolveMx(domain), 4000);
+    ok = mx.some(r => r.exchange && r.exchange !== ".");
+  } catch (e: any) {
+    if (NO_MAIL.has(e?.code)) {
+      // No MX record: mail falls back to the domain's own address (RFC 5321).
+      try { await withTimeout(dns.resolve4(domain), 3000); ok = true; }
+      catch (e2: any) {
+        if (!NO_MAIL.has(e2?.code)) ok = true;
+        else { try { await withTimeout(dns.resolve6(domain), 3000); ok = true; } catch (e3: any) { ok = !NO_MAIL.has(e3?.code); } }
+      }
+    } // any other DNS error (timeout, server failure): let it through
+  }
+  mxCache.set(domain, { ok, at: Date.now() });
+  return ok;
+}
+export const NO_MAIL_MSG = "That email domain can't receive mail — check the spelling (e.g. gmail.com), or use another address.";
