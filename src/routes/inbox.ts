@@ -4,6 +4,7 @@ import { requireAuth, AuthRequest, requireCanSend } from "../middleware/auth";
 import { getWhatsAppProvider } from "../services/whatsapp";
 import { sendGroupMessage, SendError } from "../services/sendMessage";
 import { upsertContact } from "../services/contacts";
+import { getAssignmentSettings, saveAssignmentSettings, candidates, assignChat } from "../services/assignment";
 import { toWaJid, phoneDigits } from "../services/whatsapp/groupUtils";
 
 /** Inbox tools: private notes, flagged ("needs reply") messages, quick replies, and the waiting-for-reply summary. */
@@ -134,4 +135,43 @@ inboxRouter.post("/direct", requireCanSend, async (req: AuthRequest, res) => {
     catch (e) { if (e instanceof SendError) return res.status(e.status).json({ code: e.code, error: e.message, chatId: chat.id }); throw e; }
   }
   res.status(201).json({ chat: { id: chat.id, name: chat.name, kind: "direct", connectionId: chat.connection_id }, message });
+});
+
+// ── Team inbox: chat owners, availability, auto-assignment settings ──
+/** Assign a chat to a teammate (or null to unassign). Anyone on the team can do this. */
+inboxRouter.patch("/chats/:id/assign", async (req: AuthRequest, res) => {
+  const orgId = req.user!.organizationId;
+  const g = await db("wa_groups").where({ id: req.params.id, organization_id: orgId }).whereNull("left_at").first();
+  if (!g) return res.status(404).json({ error: "Chat not found." });
+  const to = req.body?.assigneeId ? String(req.body.assigneeId) : null;
+  if (to && !(await db("users").where({ id: to, organization_id: orgId }).whereNot("role", "PLATFORM_ADMIN").first())) return res.status(400).json({ error: "Assign the chat to someone on your team." });
+  await assignChat(orgId, g.id, to, { actorId: req.user!.id, source: (req as any).apiKey ? "api" : "app" });
+  const row = await db("wa_groups").where({ id: g.id }).first();
+  res.json({ id: row.id, assigneeId: row.assignee_id || null, assignedAt: row.assigned_at || null });
+});
+/** "Away": stop receiving auto-assigned chats (already-owned chats stay). */
+inboxRouter.patch("/me/availability", async (req: AuthRequest, res) => {
+  const on = req.body?.acceptingChats !== false;
+  await db("users").where({ id: req.user!.id, organization_id: req.user!.organizationId }).update({ accepting_chats: on });
+  res.json({ acceptingChats: on });
+});
+/** Auto-assignment settings plus the team (availability and current load) — for the inbox and the Settings page. */
+inboxRouter.get("/assignment", async (req: AuthRequest, res) => {
+  const orgId = req.user!.organizationId;
+  const s = await getAssignmentSettings(orgId);
+  const [team, loads] = await Promise.all([
+    db("users").where({ organization_id: orgId }).whereNot("role", "PLATFORM_ADMIN").orderBy("name").select("id", "name", "role", "accepting_chats"),
+    candidates(orgId, { ...s, members: null }).catch(() => [] as any[]),
+  ]);
+  const load = new Map(loads.map((c: any) => [c.id, c.load]));
+  const owned = new Map((await db("wa_groups").where({ organization_id: orgId, selected: true }).whereNull("left_at").whereNotNull("assignee_id")
+    .groupBy("assignee_id").select("assignee_id").count("* as n")).map((r: any) => [r.assignee_id, Number(r.n)]));
+  res.json({ settings: s, me: req.user!.id,
+    team: team.map((u: any) => ({ id: u.id, name: u.name, role: u.role, acceptingChats: u.accepting_chats !== false,
+      inRotation: !s.members || s.members.includes(u.id), chats: owned.get(u.id) || 0, load: load.get(u.id) ?? 0 })) });
+});
+inboxRouter.put("/assignment", async (req: AuthRequest, res) => {
+  if (!isAdmin(req)) return res.status(403).json({ error: "Only workspace owners and admins can change assignment rules." });
+  try { res.json({ settings: await saveAssignmentSettings(req.user!.organizationId, req.body ?? {}) }); }
+  catch (e: any) { res.status(400).json({ error: e.message }); }
 });

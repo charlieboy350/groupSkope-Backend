@@ -4,7 +4,7 @@ import { getEntitlements } from "./access";
 import { getAiAgent, aiLive } from "./ai/AiAgent";
 import { canSpend, chargeAi } from "./wallet";
 import { getWhatsAppProvider } from "./whatsapp";
-import { createTicket as newTicket, PRIORITIES } from "./tickets"; import type { TicketPriority } from "../shared";
+import { createTicket as newTicket, PRIORITIES } from "./tickets"; import { autoAssignChat } from "./assignment"; import type { TicketPriority } from "../shared";
 
 /**
  * Runs for every new INBOUND group message (live WhatsApp or the manual/simulated inbound route):
@@ -58,6 +58,9 @@ export async function evaluateMessage(organizationId: string, messageId: string)
   const can = { rules: has("automation_rules"), ai: has("ai_robot"), tickets: has("ticketing"), integrations: has("integrations") };
   const canSend = !!group?.selected; // only ever talk in groups the workspace manages
   const taken: string[] = []; let replied = false; let ticketId: string | null = null;
+
+  // ---- 0. team inbox: give an unowned chat to the next teammate (when auto-assignment is on) ----
+  if (canSend) { const who = await autoAssignChat(organizationId, group).catch(() => null); if (who && who !== group.assignee_id) taken.push(`assigned:${who.slice(0, 8)}`); }
 
   // ---- 1. keyword rules ----
   if (can.rules) {

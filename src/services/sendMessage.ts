@@ -4,6 +4,7 @@ import type { OutMedia, QuoteRef } from "./whatsapp/types";
 import { emitEvent } from "./webhooks";
 import { publicMessage } from "./publicDTO";
 import { putFile } from "../lib/storage";
+import { claimOnReply } from "./assignment";
 import express from "express";
 export { publicMessage };
 
@@ -83,6 +84,7 @@ export async function sendGroupMessage(orgId: string, groupId: string, rawBody: 
   await db("messages").insert(m);
   // Replying answers the group's flagged messages ("needs reply").
   await db("messages").where({ organization_id: orgId, group_id: group.id }).whereNotNull("flagged_at").update({ flagged_at: null, flagged_by_id: null });
+  await claimOnReply(orgId, group, opts.userId).catch(() => {}); // first teammate to reply owns an unowned chat
   const row = await db("messages").where({ id: m.id }).first();
   emitEvent(orgId, "message.sent", { message: publicMessage(row, group), source: opts.source || "app" });
   return { message: row, group, created: true };
