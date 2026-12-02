@@ -418,8 +418,9 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
     if (running) return running;
     const p = (async () => {
       const row = await db("messages").where({ id: messageId, organization_id: orgId }).first();
+      // Already stored (files we sent are saved to S3 when sent; received ones after their first download).
+      if (row?.media_type && fileExists(row.media_path)) return { ref: row.media_path, mime: row.media_mime, name: row.media_name };
       if (!row?.media_type || !row.media_meta) throw new Error("no_media: this message has no downloadable media");
-      if (fileExists(row.media_path)) return { ref: row.media_path, mime: row.media_mime, name: row.media_name };
       const g = row.group_id ? await db("wa_groups").where({ id: row.group_id }).first() : null;
       if (!g) throw new Error("no_media: message has no group");
       const s = await this.ensureSession(orgId, g.connection_id, 8000);

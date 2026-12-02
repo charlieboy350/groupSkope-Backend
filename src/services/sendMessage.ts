@@ -27,7 +27,7 @@ export function mediaKind(mime: string): OutMedia["kind"] {
 const LABEL: Record<OutMedia["kind"], string> = { image: "[Image]", video: "[Video]", audio: "[Audio]", document: "[Document]" };
 const EXT: Record<string, string> = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "video/mp4": "mp4", "video/3gpp": "3gp", "audio/mpeg": "mp3",
   "audio/ogg": "ogg", "audio/mp4": "m4a", "audio/aac": "aac", "application/pdf": "pdf" };
-const extOf = (mime: string, name?: string | null) => EXT[mime.split(";")[0].trim()] || (name && /\.([a-z0-9]{1,8})$/i.exec(name)?.[1]?.toLowerCase()) || "bin";
+export const extOf = (mime: string, name?: string | null) => EXT[mime.split(";")[0].trim()] || (name && /\.([a-z0-9]{1,8})$/i.exec(name)?.[1]?.toLowerCase()) || "bin";
 /** A file name that's safe to show and to put in a header. */
 export const cleanFileName = (n: unknown) => String(n || "").replace(/[\\/\0-\x1f"<>|:*?]/g, "_").trim().slice(0, 120) || null;
 

@@ -2,6 +2,8 @@ import { db, newId } from "../lib/db";
 import { getWhatsAppProvider } from "./whatsapp";
 import { renderTemplate } from "../shared";
 import { getEntitlements } from "./access";
+import { readFile } from "../lib/storage";
+import type { OutMedia } from "./whatsapp/types";
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
 /** A scheduled campaign more than this late (e.g. the API was down) is marked MISSED instead of posting late. */
@@ -31,6 +33,16 @@ export async function processCampaign(campaignId: string) {
   const perMinute = Math.max(1, campaign.throttle_per_minute || 20);
   const delay = provider.name === "mock" ? 250 : Math.round(60_000 / perMinute); // real numbers: honour the throttle
   const deliveries = await db("campaign_deliveries").where({ campaign_id: campaignId, status: "QUEUED" });
+  // Attached file: read once from storage, sent to every group with the message as caption.
+  let media: OutMedia | null = null;
+  if (campaign.media_path) {
+    try { media = { kind: campaign.media_type, data: await readFile(campaign.media_path), mime: campaign.media_mime, fileName: campaign.media_name }; }
+    catch (e: any) {
+      await db("campaign_deliveries").where({ campaign_id: campaignId, status: "QUEUED" }).update({ status: "FAILED", error: "The attached file couldn't be read — attach it again", updated_at: new Date() });
+      await db("campaigns").where({ id: campaignId }).update({ status: "FAILED", updated_at: new Date() }); return;
+    }
+  }
+  const mediaLabel = media ? (media.kind === "document" && media.fileName ? `[Document: ${media.fileName}]` : media.kind === "video" ? "[Video]" : "[Image]") : "";
   let sent = 0, failed = 0;
   for (const [i, d] of deliveries.entries()) {
     try {
@@ -38,10 +50,11 @@ export async function processCampaign(campaignId: string) {
       if (!group?.selected) { await db("campaign_deliveries").where({ id: d.id }).update({ status: "SKIPPED", error: "group not selected", updated_at: new Date() }); continue; }
       await db("campaign_deliveries").where({ id: d.id }).update({ status: "SENDING", updated_at: new Date() });
       const body = renderTemplate(campaign.body, { group: group.name, name: group.name, business: org?.name || "" });
-      const { waMessageId } = await provider.sendToGroup(campaign.organization_id, group.connection_id, group.wa_group_id, body);
+      const { waMessageId } = await provider.sendToGroup(campaign.organization_id, group.connection_id, group.wa_group_id, body, media ? { media } : undefined);
       await db("campaign_deliveries").where({ id: d.id }).update({ status: "SENT", sent_at: new Date(), error: null, updated_at: new Date() });
       await db("messages").insert({ id: newId(), organization_id: campaign.organization_id, group_id: group.id, direction: "OUTBOUND", is_group: true,
-        body, sender_name: org?.name || "Business", wa_message_id: waMessageId || null, labels: ["campaign"] });
+        body: body || mediaLabel, sender_name: org?.name || "Business", wa_message_id: waMessageId || null, labels: ["campaign"],
+        ...(media ? { media_type: media.kind, media_mime: media.mime, media_name: media.fileName || null, media_path: campaign.media_path } : {}) });
       sent++;
     } catch (e: any) {
       failed++;
