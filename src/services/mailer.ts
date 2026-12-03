@@ -42,7 +42,7 @@ function layout(title: string, bodyHtml: string, cta?: { label: string; url: str
 <tr><td style="font-size:20px;font-weight:700;color:#0f172a;padding-bottom:10px">${esc(title)}</td></tr>
 <tr><td style="font-size:15px;line-height:1.6">${bodyHtml}</td></tr>
 ${button}
-<tr><td style="padding-top:22px;font-size:12px;color:#64748b;border-top:1px solid #e2e8f0;margin-top:18px">GroupSkope · Every WhatsApp group in scope</td></tr>
+<tr><td style="padding-top:22px;font-size:12px;color:#64748b;border-top:1px solid #e2e8f0;margin-top:18px">GroupSkope · Your support team’s best friend in WhatsApp groups</td></tr>
 </table></td></tr></table></body></html>`;
 }
 
@@ -51,7 +51,7 @@ export function welcomeEmail(name: string): Pick<Email, "subject" | "html" | "te
   return {
     subject: "Welcome to GroupSkope",
     html: layout(`Welcome, ${name || "there"} 👋`,
-      `<p style="margin:0 0 12px">Your 14-day free trial has started. Link your WhatsApp number, pick the groups you want to manage, and send your first campaign.</p>`,
+      `<p style="margin:0 0 12px">Your 14-day free trial has started. Link your WhatsApp number, pick the groups you want to manage, and your team can start answering from one inbox.</p>`,
       { label: "Connect WhatsApp", url }),
     text: `Welcome to GroupSkope, ${name || "there"}!\n\nYour 14-day free trial has started. Link your WhatsApp number and pick your groups:\n${url}\n`,
   };
@@ -75,7 +75,7 @@ export function inviteEmail(o: { name: string; company: string; url: string; tri
   return {
     subject: `You're invited to GroupSkope — ${o.company}`,
     html: layout(`Welcome to GroupSkope, ${o.name || "there"} 👋`,
-      `<p style="margin:0 0 12px">We've set up <b>${esc(o.company)}</b> on GroupSkope — every WhatsApp group in scope: campaigns, tickets and AI replies in one place.</p>
+      `<p style="margin:0 0 12px">We've set up <b>${esc(o.company)}</b> on GroupSkope — your support team’s best friend in WhatsApp groups: shared inbox, tickets and AI replies in one place.</p>
        <p style="margin:0 0 12px">${esc(offer)}</p>
        <p style="margin:0 0 12px;color:#64748b;font-size:13px">The link works for 7 days.</p>`,
       { label: "Set your password", url: o.url }),
@@ -87,7 +87,7 @@ export function memberInviteEmail(o: { name: string; company: string; inviter: s
   return {
     subject: `${o.inviter} invited you to ${o.company} on groupSkope`,
     html: layout(`Join ${o.company} on groupSkope`,
-      `<p style="margin:0 0 12px">Hi ${esc(o.name || "there")}, <b>${esc(o.inviter)}</b> added you to <b>${esc(o.company)}</b> — chats, campaigns and tickets for your WhatsApp groups in one place.</p>
+      `<p style="margin:0 0 12px">Hi ${esc(o.name || "there")}, <b>${esc(o.inviter)}</b> added you to <b>${esc(o.company)}</b> — chats and tickets for your WhatsApp groups in one place.</p>
        <p style="margin:0 0 12px;color:#64748b;font-size:13px">The link works for 7 days.</p>`,
       { label: "Set your password", url: o.url }),
     text: `Hi ${o.name || "there"},\n\n${o.inviter} added you to ${o.company} on groupSkope. Set your password (link valid for 7 days):\n${o.url}\n`,

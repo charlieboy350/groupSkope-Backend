@@ -6,12 +6,12 @@ export type PlanTier = "core" | "pro";
 export type PlanId = "core_29" | "pro_40";
 export type Feature = "inbox" | "campaigns" | "ticketing" | "integrations" | "automation_rules" | "ai_robot";
 export interface PlanDef { id: PlanId; tier: PlanTier; name: string; priceUsd: number; features: Feature[]; blurb: string }
-export const PRODUCT = { name: 'GroupSkope', tagline: 'Every WhatsApp group in scope — campaigns, tickets and AI automation in one place.' } as const;
+export const PRODUCT = { name: 'GroupSkope', tagline: 'Your support team’s best friend in WhatsApp groups — shared inbox, tickets and AI replies in one place.' } as const;
 export const PLANS: Record<PlanId, PlanDef> = {
-  core_29: { id: "core_29", tier: "core", name: "Core", priceUsd: 20, blurb: "WhatsApp connect, selected groups, shared inbox & campaigns.",
-    features: ["inbox", "campaigns"] },
+  core_29: { id: "core_29", tier: "core", name: "Core", priceUsd: 20, blurb: "WhatsApp connect, selected groups and a shared team inbox with assignment & labels.",
+    features: ["inbox"] },
   pro_40: { id: "pro_40", tier: "pro", name: "Pro", priceUsd: 30, blurb: "Everything in Core + ticketing, Slack/ClickUp/Jira sync & the AI robot (AI usage paid from your prepaid wallet).",
-    features: ["inbox", "campaigns", "ticketing", "integrations", "automation_rules", "ai_robot"] },
+    features: ["inbox", "ticketing", "integrations", "automation_rules", "ai_robot"] },
 };
 export const PLAN_LIST = Object.values(PLANS);
 export const planTier = (planId?: string | null): PlanTier => (planId === "pro_40" ? "pro" : "core");
@@ -28,8 +28,8 @@ export const CAMPAIGN_VARIABLES = ["{{name}}", "{{group}}", "{{business}}"] as c
 export interface AuthUser { id: string; organizationId: string; email: string; name: string; role: Role; isSuperAdmin?: boolean }
 export interface WaGroupDTO { id: string; waGroupId: string; name: string; participantCount: number; selected: boolean }
 // ── Free trial & access ─────────────────────────────────────────────────────
-// New workspaces get a TRIAL_DAYS free trial (no card). During the trial only the inbox (chats), campaigns and
-// WhatsApp numbers work: at most TRIAL_MAX_GROUPS groups, at most TRIAL_MAX_CAMPAIGNS campaigns, and no tickets,
+// New workspaces get a TRIAL_DAYS free trial (no card). During the trial only the inbox (chats) and
+// WhatsApp numbers work: at most TRIAL_MAX_GROUPS groups, and no tickets,
 // integrations, AI or automations. When the trial (or a cancelled plan) ends without a paid subscription, every
 // screen shows the plans until they subscribe.
 export const TRIAL_DAYS = 14;

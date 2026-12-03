@@ -3,10 +3,10 @@
 import "./lib/loadEnv"; import "express-async-errors"; import express from "express"; import cors from "cors";
 import { authRouter } from "./routes/auth"; import { orgRouter } from "./routes/organizations";
 import { whatsappRouter } from "./routes/whatsapp"; import { groupsRouter } from "./routes/groups";
-import { messagesRouter } from "./routes/messages"; import { campaignsRouter } from "./routes/campaigns";
+import { messagesRouter } from "./routes/messages"; 
 import { ticketsRouter } from "./routes/tickets"; import { automationsRouter } from "./routes/automations";
 import { integrationsRouter } from "./routes/integrations"; import { billingRouter, paddleWebhook } from "./routes/billing";
-import { adminRouter } from "./routes/admin"; import { developerRouter } from "./routes/developer"; import { v1Router } from "./routes/v1"; import { startWebhookWorker } from "./services/webhooks"; import { startSlaWatcher } from "./services/tickets"; import { inboxRouter } from "./routes/inbox"; import { contactsRouter } from "./routes/contacts"; import { reportsRouter } from "./routes/reports"; import { teamRouter } from "./routes/team"; import { getWhatsAppProvider } from "./services/whatsapp"; import { startCampaignScheduler } from "./services/campaignProcessor";
+import { adminRouter } from "./routes/admin"; import { developerRouter } from "./routes/developer"; import { v1Router } from "./routes/v1"; import { startWebhookWorker } from "./services/webhooks"; import { startSlaWatcher } from "./services/tickets"; import { inboxRouter } from "./routes/inbox"; import { contactsRouter } from "./routes/contacts"; import { reportsRouter } from "./routes/reports"; import { teamRouter } from "./routes/team"; import { getWhatsAppProvider } from "./services/whatsapp";
 const app = express();
 // CORS: in production set CORS_ORIGIN to your Vercel URL(s), comma-separated (e.g. https://app.groupskope.com,https://groupskope.vercel.app).
 // Unset = allow any origin (local dev only).
@@ -19,7 +19,8 @@ app.use(express.json({ limit: "1mb" })); // profile photos arrive as small data 
 app.get("/health", (_req, res) => res.json({ ok: true, service: "groupskope-api" }));
 app.use("/api/auth", authRouter); app.use("/api/organizations", orgRouter);
 app.use("/api/whatsapp", whatsappRouter); app.use("/api/groups", groupsRouter);
-app.use("/api/messages", messagesRouter); app.use("/api/campaigns", campaignsRouter);
+app.use("/api/messages", messagesRouter); // Campaigns (one message to many groups) are switched off: GroupSkope is a support inbox, not a sending tool.
+app.use("/api/campaigns", (_req, res) => res.status(410).json({ error: "campaigns_removed", detail: "Campaigns are no longer available." }));
 app.use("/api/tickets", ticketsRouter); app.use("/api/automations", automationsRouter);
 app.use("/api/integrations", integrationsRouter); app.use("/api/billing", billingRouter);
 app.use("/api/admin", adminRouter);
@@ -35,9 +36,8 @@ process.on("uncaughtException", (err: any) => console.error("[uncaughtException]
 const port = Number(process.env.PORT || 4000);
 if (require.main === module) app.listen(port, () => {
   console.log(`API on http://localhost:${port}`);
-  // DISABLE_BACKGROUND_JOBS=1 (local live mode): only the EC2 server reconnects WhatsApp and sends scheduled campaigns.
-  if (process.env.DISABLE_BACKGROUND_JOBS === "1") { console.log("Background jobs disabled (WhatsApp reconnect, campaign scheduler, webhook deliveries, SLA alerts)"); return; }
-  startCampaignScheduler();
+  // DISABLE_BACKGROUND_JOBS=1 (local live mode): only the EC2 server reconnects WhatsApp.
+  if (process.env.DISABLE_BACKGROUND_JOBS === "1") { console.log("Background jobs disabled (WhatsApp reconnect, webhook deliveries, SLA alerts)"); return; }
   startWebhookWorker();
   startSlaWatcher();
   const provider: any = getWhatsAppProvider();
