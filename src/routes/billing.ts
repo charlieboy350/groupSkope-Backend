@@ -55,7 +55,8 @@ billingRouter.get("/overview", async (req: AuthRequest, res) => {
     plan: PLANS[(s?.plan_id || "core_29") as PlanId], seats: await seatCount(o),
     usage: { selectedGroups, messagesThisMonth, campaignsThisMonth, seats },
     events, canManage: canManage(req),
-    paypal: provider ? { enabled: true, environment: env, autopayUrl: paypalAutopayUrl(env) } : { enabled: false },
+    // clientId is public (it loads PayPal's buttons in the browser); the secret never leaves the server.
+    paypal: provider ? { enabled: true, environment: env, autopayUrl: paypalAutopayUrl(env), clientId: paypalCfg(env).clientId } : { enabled: false },
     wallet: await walletSummary(o, env),
   });
 });
@@ -218,10 +219,11 @@ billingRouter.post("/paypal/topup", async (req: AuthRequest, res) => {
     const r = await paypal<any>(env, "POST", "/v2/checkout/orders", {
       intent: "CAPTURE",
       purchase_units: [{ custom_id: `topup:${o}`, description: "GroupSkope AI wallet top-up", amount: { currency_code: "USD", value: amount.toFixed(2) } }],
-      payment_source: { paypal: { experience_context: { ...experience({ paypal: "topup" }, { topup: topupPackId(amount), paypal: "cancelled" }, "PAY_NOW"),
-        user_action: "PAY_NOW", payment_method_preference: "IMMEDIATE_PAYMENT_REQUIRED" } } },
+      // sdk: PayPal's on-page buttons (PayPal or card) take the payment, so no redirect URLs; otherwise PayPal's own page.
+      ...(req.body?.sdk ? {} : { payment_source: { paypal: { experience_context: { ...experience({ paypal: "topup" }, { topup: topupPackId(amount), paypal: "cancelled" }, "PAY_NOW"),
+        user_action: "PAY_NOW", payment_method_preference: "IMMEDIATE_PAYMENT_REQUIRED" } } } }),
     }, { requestId: `topup-${o}-${Date.now()}` });
-    const url = linkOf(r, "payer-action", "approve"); if (!url) throw new Error("paypal_500: PayPal didn't return an approval link");
+    const url = linkOf(r, "payer-action", "approve"); if (!url && !req.body?.sdk) throw new Error("paypal_500: PayPal didn't return an approval link");
     res.json({ orderId: r.id, approveUrl: url });
   } catch (e) { paypalError(res, e); }
 });
