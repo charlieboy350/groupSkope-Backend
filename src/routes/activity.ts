@@ -1,6 +1,6 @@
 import { Router } from "express"; import { db } from "../lib/db"; import { requireAuth, AuthRequest } from "../middleware/auth";
 export const activityRouter = Router(); activityRouter.use(requireAuth);
-const KINDS = ["campaign", "ticket", "member", "number", "group", "list"];
+const KINDS = ["campaign", "ticket", "member", "number", "group", "list", "call"];
 /** Workspace activity, newest first. ?kind=campaign|ticket|member|number|group|list, ?before=<ISO> for the next page. */
 activityRouter.get("/", async (req: AuthRequest, res) => {
   const orgId = req.user!.organizationId;

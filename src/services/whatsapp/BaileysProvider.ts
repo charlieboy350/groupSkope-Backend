@@ -22,6 +22,7 @@ import { db, newId } from "../../lib/db";
 import { emitEvent } from "../webhooks";
 import { publicMessage } from "../publicDTO";
 import { recordSender, syncGroupMembers } from "../contacts";
+import { recordCall } from "../calls";
 
 /** Baileys' WebSocket ignores env proxies — build an agent when a proxy is configured (dev sandboxes, corporate egress).
  *  Typed require: https-proxy-agent v9 ships ESM-style types that this project's legacy moduleResolution can't resolve. */
@@ -249,6 +250,12 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
       sock.ev.on("messages.upsert", async evt => {
         if (evt.type !== "notify") { debug(s.orgId, `skip upsert type=${evt.type} n=${evt.messages.length}`); return; }
         for (const msg of evt.messages) this.storeMessage(s, msg, true).catch(e => debug(s.orgId, `store error ${e?.message || e}`));
+      });
+
+      // Calls: a linked device can't answer them, so log each one (missed / answered or declined on the phone).
+      sock.ev.on("call", calls => {
+        const mine = [sock.user?.id, (sock.user as any)?.lid].filter(Boolean).map(String);
+        for (const c of calls || []) recordCall(s.orgId, s.connectionId, c as any, mine).catch(e => debug(s.orgId, `call log error ${e?.message || e}`));
       });
 
       // Group changes made on the phone or by other admins: keep our name / member count current.
