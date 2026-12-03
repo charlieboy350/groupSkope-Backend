@@ -4,6 +4,7 @@ import { renderTemplate } from "../shared";
 import { getEntitlements } from "./access";
 import { readFile } from "../lib/storage";
 import type { OutMedia } from "./whatsapp/types";
+import { queueNextRun } from "./campaignRepeat";
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
 /** A scheduled campaign more than this late (e.g. the API was down) is marked MISSED instead of posting late. */
@@ -20,6 +21,10 @@ export async function processCampaign(campaignId: string) {
   if (getWhatsAppProvider().name === "disabled") throw new Error("not_connected_yet: campaigns are sent by the server, not local live mode");
   { const c0 = await db("campaigns").where({ id: campaignId }).first();
     if (c0 && !(await getEntitlements(c0.organization_id)).canSend) {
+      // A repeating series pauses instead of failing, so it can be resumed after choosing a plan.
+      if (c0.series_id && c0.repeat !== "none" && c0.status === "SCHEDULED") {
+        await db("campaigns").where({ id: campaignId }).update({ status: "PAUSED", updated_at: new Date() }); return;
+      }
       await db("campaign_deliveries").where({ campaign_id: campaignId, status: "QUEUED" }).update({ status: "FAILED", error: "Free trial ended — choose a plan to send", updated_at: new Date() });
       await db("campaigns").where({ id: campaignId }).update({ status: "FAILED", updated_at: new Date() });
       return;
@@ -28,6 +33,8 @@ export async function processCampaign(campaignId: string) {
     .update({ status: "SENDING", updated_at: new Date() });
   if (!claimed) return; // already being sent
   const campaign = await db("campaigns").where({ id: campaignId }).first(); if (!campaign) return;
+  // Repeating series: line up the next run now, so it exists even if this send takes a while or fails.
+  await queueNextRun(campaign).catch(e => console.error("[campaigns] couldn't queue next run", e));
   const org = await db("organizations").where({ id: campaign.organization_id }).first();
   const provider = getWhatsAppProvider();
   const perMinute = Math.max(1, campaign.throttle_per_minute || 20);
@@ -79,6 +86,7 @@ export function startCampaignScheduler(everyMs = 20_000) {
       for (const c of due) {
         if (Date.now() - new Date(c.scheduled_at).getTime() > SCHEDULE_GRACE_MS) {
           await db("campaigns").where({ id: c.id, status: "SCHEDULED" }).update({ status: "MISSED", updated_at: new Date() });
+          await queueNextRun(c).catch(e => console.error("[campaigns] couldn't queue next run", e)); // a repeating series keeps going
           console.log(`[campaigns] "${c.title}" missed its schedule (${new Date(c.scheduled_at).toISOString()}) — not sent; use Send now`);
           continue;
         }

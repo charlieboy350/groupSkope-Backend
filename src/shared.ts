@@ -19,7 +19,8 @@ export const hasFeature = (planId: string | null | undefined, f: Feature) => (PL
 export type Role = "OWNER" | "ADMIN" | "AGENT" | "PLATFORM_ADMIN";
 export type TicketStatus = "OPEN" | "IN_PROGRESS" | "RESOLVED" | "CLOSED";
 export type TicketPriority = "LOW" | "MEDIUM" | "HIGH" | "URGENT";
-export type CampaignStatus = "DRAFT" | "SCHEDULED" | "SENDING" | "SENT" | "FAILED" | "MISSED";
+export type CampaignStatus = "DRAFT" | "SCHEDULED" | "PAUSED" | "SENDING" | "SENT" | "FAILED" | "MISSED" | "CANCELLED";
+export type CampaignRepeat = "none" | "daily" | "weekly" | "monthly";
 export type DeliveryStatus = "QUEUED" | "SENDING" | "SENT" | "FAILED" | "SKIPPED";
 export type IntegrationProvider = "SLACK" | "CLICKUP" | "JIRA";
 export const INTEGRATION_PROVIDERS: IntegrationProvider[] = ["SLACK", "CLICKUP", "JIRA"];
