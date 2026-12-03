@@ -137,9 +137,34 @@ adminRouter.get("/orgs/:id", async (req, res) => {
   });
 });
 
+/**
+ * An organisation's customers (its WhatsApp contacts): name, phone and how many of its groups they're in.
+ * Never any message content — the admin portal doesn't show chats. ?q= searches name / phone, ?offset= pages (100 at a time).
+ */
+adminRouter.get("/orgs/:id/customers", async (req, res) => {
+  const org = await db("organizations").where({ id: req.params.id }).first("id");
+  if (!org) return res.status(404).json({ error: "not_found" });
+  const q = String(req.query.q || "").trim().slice(0, 80); const offset = Math.max(0, Number(req.query.offset) || 0);
+  const base = () => { const b = db("contacts").where({ "contacts.organization_id": org.id });
+    if (q) b.where(w => w.whereILike("contacts.name", `%${q}%`).orWhereILike("contacts.phone", `%${q}%`).orWhereILike("contacts.wa_id", `%${q}%`)); return b; };
+  const [total, rows] = await Promise.all([
+    count(base()),
+    base().select("contacts.id", "contacts.name", "contacts.phone", "contacts.wa_id", "contacts.opted_out", "contacts.created_at")
+      .orderBy("contacts.created_at", "desc").limit(100).offset(offset),
+  ]);
+  res.json({ total, offset, customers: rows.map((c: any) => ({ id: c.id, name: c.name || null, phone: c.phone || String(c.wa_id || "").split("@")[0] || null,
+    optedOut: !!c.opted_out, createdAt: c.created_at })) });
+});
+
 /** Switch a company between test mode (PayPal / Paddle sandbox) and live billing. */
 adminRouter.patch("/orgs/:id", async (req, res) => {
   if (typeof req.body?.paddleSandbox !== "boolean") return res.status(400).json({ error: "paddleSandbox (true/false) required" });
+  // A running subscription lives in one PayPal environment — switching would orphan it.
+  const running = await db("subscriptions").where({ organization_id: req.params.id }).whereNot({ status: "canceled" })
+    .where(q => q.whereNotNull("paypal_subscription_id").orWhereNotNull("paddle_subscription_id")).first("id");
+  const org0 = await db("organizations").where({ id: req.params.id }).first("paddle_sandbox");
+  if (running && org0 && !!org0.paddle_sandbox !== req.body.paddleSandbox)
+    return res.status(409).json({ error: `This company has an active ${org0.paddle_sandbox ? "sandbox" : "live"} subscription. Cancel it before switching.` });
   const n = await db("organizations").where({ id: req.params.id }).update({ paddle_sandbox: req.body.paddleSandbox, updated_at: new Date() });
   if (!n) return res.status(404).json({ error: "not_found" });
   res.json({ ok: true, paddleSandbox: req.body.paddleSandbox });
