@@ -24,7 +24,7 @@ const countByOrg = async (table: string, extra: Record<string, any> = {}) => {
 
 adminRouter.get("/stats", async (_req, res) => {
   // Paying = a Paddle subscription that is active (or retrying a failed renewal). Trials and offline plans aren't revenue.
-  const planRows = await db("subscriptions").whereNotNull("paddle_subscription_id").whereIn("status", ["active", "past_due"])
+  const planRows = await db("subscriptions").where(q => q.whereNotNull("paddle_subscription_id").orWhereNotNull("paypal_subscription_id")).whereIn("status", ["active", "past_due"])
     .select("plan_id").count("* as c").groupBy("plan_id");
   const subscriptionsByPlan: Record<string, number> = { core_29: 0, pro_40: 0 };
   for (const r of planRows) subscriptionsByPlan[r.plan_id] = Number(r.c);
@@ -47,7 +47,7 @@ adminRouter.get("/stats", async (_req, res) => {
 adminRouter.get("/orgs", async (_req, res) => {
   const [orgs, subs, users, groupCounts, campaignCounts, ticketCounts, conns] = await Promise.all([
     db("organizations").select("id", "name", "created_at", "paddle_sandbox", "suspended_at").orderBy("created_at", "desc"),
-    db("subscriptions").select("organization_id", "plan_id", "status", "current_period_end", "paddle_subscription_id", "cancel_at_period_end"),
+    db("subscriptions").select("organization_id", "plan_id", "status", "current_period_end", "paddle_subscription_id", "paypal_subscription_id", "cancel_at_period_end"),
     db("users").select("organization_id", "name", "email", "role", "created_at").orderBy("created_at", "asc"),
     countByOrg("wa_groups", { selected: true, kind: "group" }),
     countByOrg("campaigns"),
@@ -72,7 +72,7 @@ adminRouter.get("/orgs", async (_req, res) => {
       id: o.id, name: o.name, created_at: o.created_at, paddle_sandbox: !!o.paddle_sandbox,
       suspended: !!o.suspended_at, state: orgState(o, subByOrg.get(o.id)),
       plan_id: planByOrg.get(o.id) || "core_29",
-      subscription_status: (subByOrg.get(o.id) as any)?.paddle_subscription_id ? (subByOrg.get(o.id) as any).status : "trial",
+      subscription_status: ((subByOrg.get(o.id) as any)?.paddle_subscription_id || (subByOrg.get(o.id) as any)?.paypal_subscription_id) ? (subByOrg.get(o.id) as any).status : "trial",
       period_end: (subByOrg.get(o.id) as any)?.current_period_end || null,
       numbers: numbersByOrg.get(o.id) || { total: 0, connected: 0 },
       owner_email: owner?.email || null, owner_name: owner?.name || null,
@@ -124,8 +124,9 @@ adminRouter.get("/orgs/:id", async (req, res) => {
     id: org.id, name: org.name, website: org.website, phone: org.phone, supportEmail: org.support_email, createdAt: org.created_at, paddleSandbox: !!org.paddle_sandbox,
     suspended: !!org.suspended_at, suspendedAt: org.suspended_at, suspendedReason: org.suspended_reason, state: orgState(org, sub),
     trial: (() => { const e = entitlementsFor(sub); return { endsAt: e.periodEndsAt, daysLeft: e.daysLeft }; })(),
-    subscription: sub && { planId: sub.plan_id, status: sub.paddle_subscription_id ? sub.status : "trial", currentPeriodEnd: sub.current_period_end,
-      cancelAtPeriodEnd: !!sub.cancel_at_period_end, paddleCustomerId: sub.paddle_customer_id, paddleSubscriptionId: sub.paddle_subscription_id },
+    subscription: sub && { planId: sub.plan_id, status: sub.paddle_subscription_id || sub.paypal_subscription_id ? sub.status : "trial", currentPeriodEnd: sub.current_period_end,
+      cancelAtPeriodEnd: !!sub.cancel_at_period_end, paddleCustomerId: sub.paddle_customer_id, paddleSubscriptionId: sub.paddle_subscription_id,
+      provider: sub.billing_provider || null, paypalSubscriptionId: sub.paypal_subscription_id || null, paypalPayerEmail: sub.paypal_payer_email || null },
     users: await Promise.all(users.map(async (u: any) => ({ ...u, role: isSuperAdmin(u) ? "PLATFORM_ADMIN" : u.role, invite: await inviteStatus(u.id) }))),
     numbers: numbers.map((n: any) => ({ ...n, groups: groupsByConn.get(n.id) || { total: 0, selected: 0 } })),
     usage: { messages: counts[0], campaigns: counts[1], tickets: counts[2] },
@@ -136,7 +137,7 @@ adminRouter.get("/orgs/:id", async (req, res) => {
   });
 });
 
-/** Switch a company between Paddle sandbox (test) and live billing. */
+/** Switch a company between test mode (PayPal / Paddle sandbox) and live billing. */
 adminRouter.patch("/orgs/:id", async (req, res) => {
   if (typeof req.body?.paddleSandbox !== "boolean") return res.status(400).json({ error: "paddleSandbox (true/false) required" });
   const n = await db("organizations").where({ id: req.params.id }).update({ paddle_sandbox: req.body.paddleSandbox, updated_at: new Date() });
@@ -171,8 +172,9 @@ function orgState(org: any, sub: any): string {
   const ent = entitlementsFor(sub);
   if (ent.state === "trial") return "trial";
   if (ent.state === "past_due") return "past_due";
-  if (ent.state === "active") return sub?.paddle_subscription_id ? "active" : "active_offline";
-  return sub?.paddle_subscription_id ? "canceled" : "trial_expired";
+  const paid = !!(sub?.paddle_subscription_id || sub?.paypal_subscription_id);
+  if (ent.state === "active") return paid ? "active" : "active_offline";
+  return paid ? "canceled" : "trial_expired";
 }
 
 adminRouter.post("/orgs/:id/suspend", async (req: AuthRequest, res) => {
@@ -200,7 +202,7 @@ adminRouter.post("/orgs/:id/trial", async (req: AuthRequest, res) => {
   if (!Number.isFinite(days) || days < 1 || days > 90) return res.status(400).json({ error: "days must be between 1 and 90" });
   const sub = await db("subscriptions").where({ organization_id: req.params.id }).first();
   if (!sub) return res.status(404).json({ error: "not_found" });
-  if (sub.paddle_subscription_id && sub.status !== "canceled") return res.status(409).json({ error: "This customer already pays through Paddle — a trial extension doesn't apply." });
+  if ((sub.paddle_subscription_id || sub.paypal_subscription_id) && sub.status !== "canceled") return res.status(409).json({ error: "This customer already pays online — a trial extension doesn't apply." });
   const from = Math.max(Date.now(), sub.current_period_end ? new Date(sub.current_period_end).getTime() : 0);
   const until = new Date(from + days * 86_400_000);
   await db("subscriptions").where({ id: sub.id }).update({ status: "trialing", current_period_end: until, cancel_at_period_end: false, updated_at: new Date() });
@@ -224,7 +226,7 @@ adminRouter.post("/orgs/:id/trial-exempt", async (req: AuthRequest, res) => {
     patch.trial_blocked_at = null; patch.trial_blocked_reason = null;
     const days = Math.round(Number(req.body.restoreDays ?? 14));
     const sub = await db("subscriptions").where({ organization_id: org.id }).first();
-    if (days > 0 && days <= 90 && sub && !sub.paddle_subscription_id && sub.status === "awaiting_payment") {
+    if (days > 0 && days <= 90 && sub && !sub.paddle_subscription_id && !sub.paypal_subscription_id && sub.status === "awaiting_payment") {
       const until = new Date(Date.now() + days * 86_400_000);
       await db("subscriptions").where({ id: sub.id }).update({ status: "trialing", current_period_end: until, updated_at: new Date() });
       trialEndsAt = until.toISOString();
@@ -370,6 +372,9 @@ adminRouter.get("/platform", async (_req, res) => {
   const { emailEnabled } = await import("../services/mailer");
   const { aiLive, aiProviderLabel } = await import("../services/ai/AiAgent");
   res.json({
+    paypal: await import("../services/paypal").then(({ paypalEnabled, paypalCfg, providerFor }) => ({
+      live: paypalEnabled("production"), sandbox: paypalEnabled("sandbox"), liveWebhook: !!paypalCfg("production").webhookId, sandboxWebhook: !!paypalCfg("sandbox").webhookId,
+      providerLive: providerFor("production"), providerSandbox: providerFor("sandbox") })),
     paddle: { live: paddleEnabled("production"), sandbox: paddleEnabled("sandbox"), liveWebhook: !!paddleCfg("production").webhookSecret, sandboxWebhook: !!paddleCfg("sandbox").webhookSecret },
     sandboxEmailDomains: sandboxEmailDomains(),
     storage: { s3: s3Enabled(), bucket: process.env.S3_BUCKET || null },

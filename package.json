@@ -2,7 +2,7 @@
   "name": "groupskope-backend",
   "version": "0.1.0",
   "private": true,
-  "description": "GroupSkope API — Express + Knex/Postgres + WhatsApp (Baileys). Deploys to EC2 with PM2.",
+  "description": "GroupSkope API \u2014 Express + Knex/Postgres + WhatsApp (Baileys). Deploys to EC2 with PM2.",
   "engines": {
     "node": ">=20"
   },
@@ -18,7 +18,8 @@
     "knex": "knex",
     "db:migrate:prod": "knex migrate:latest",
     "start:prod": "NODE_ENV=production node dist/src/index.js",
-    "db:up": "docker compose up -d"
+    "db:up": "docker compose up -d",
+    "paypal:setup": "tsx src/scripts/paypalSetup.ts"
   },
   "dependencies": {
     "@anthropic-ai/bedrock-sdk": "^1.1.3",

@@ -116,7 +116,7 @@ async function replaceableSignup(u: any): Promise<boolean> {
   const [users, linked, paid] = await Promise.all([
     db("users").where({ organization_id: u.organization_id }).count<{ c: string }[]>("id as c"),
     db("whatsapp_connections").where({ organization_id: u.organization_id }).whereNotNull("phone_number").first("id"),
-    db("subscriptions").where({ organization_id: u.organization_id }).whereNotNull("paddle_subscription_id").first("id"),
+    db("subscriptions").where({ organization_id: u.organization_id }).where(q => q.whereNotNull("paddle_subscription_id").orWhereNotNull("paypal_subscription_id")).first("id"),
   ]);
   return Number(users[0].c) === 1 && !linked && !paid;
 }

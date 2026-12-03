@@ -38,10 +38,10 @@ const apiBase = (env: PaddleEnv) => (env === "production" ? "https://api.paddle.
 export const sandboxEmailDomains = () =>
   String(process.env.PADDLE_SANDBOX_EMAIL_DOMAINS ?? "").split(",").map(d => d.trim().toLowerCase().replace(/^@/, "")).filter(Boolean);
 export const isSandboxEmail = (email?: string | null) => { const d = String(email || "").toLowerCase().split("@")[1]; return !!d && sandboxEmailDomains().includes(d); };
-/** Should a NEW company pay through sandbox? Yes for sandbox email domains — and for everyone while live Paddle isn't set up
- *  (testing phase), so checkout always works. Once live keys exist, new companies are live. */
-export const newCompanySandbox = (email?: string | null) => isSandboxEmail(email) || (!paddleEnabled("production") && paddleEnabled("sandbox"));
-/** Which Paddle environment a company pays through. */
+/** Should a NEW company pay through sandbox (test mode)? Only for sandbox email domains — every other company starts on
+ *  live billing. The superadmin switches single companies to test mode (Superadmin → company → Test mode). */
+export const newCompanySandbox = (email?: string | null) => isSandboxEmail(email);
+/** Which environment (sandbox = test mode, production = live) a company pays through — used for PayPal and Paddle. */
 export async function paddleEnvFor(orgId: string): Promise<PaddleEnv> {
   const o = await db("organizations").where({ id: orgId }).first("paddle_sandbox");
   return o?.paddle_sandbox ? "sandbox" : "production";

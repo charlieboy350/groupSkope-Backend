@@ -5,7 +5,7 @@ import { authRouter } from "./routes/auth"; import { orgRouter } from "./routes/
 import { whatsappRouter } from "./routes/whatsapp"; import { groupsRouter } from "./routes/groups";
 import { messagesRouter } from "./routes/messages"; import { campaignsRouter } from "./routes/campaigns";
 import { ticketsRouter } from "./routes/tickets"; import { automationsRouter } from "./routes/automations";
-import { integrationsRouter } from "./routes/integrations"; import { billingRouter, paddleWebhook } from "./routes/billing";
+import { integrationsRouter } from "./routes/integrations"; import { billingRouter, paddleWebhook, paypalWebhook } from "./routes/billing";
 import { adminRouter } from "./routes/admin"; import { developerRouter } from "./routes/developer"; import { v1Router } from "./routes/v1"; import { startWebhookWorker } from "./services/webhooks"; import { startSlaWatcher } from "./services/tickets"; import { inboxRouter } from "./routes/inbox"; import { contactsRouter } from "./routes/contacts"; import { reportsRouter } from "./routes/reports"; import { teamRouter } from "./routes/team"; import { getWhatsAppProvider } from "./services/whatsapp"; import { startCampaignScheduler } from "./services/campaignProcessor";
 const app = express();
 // CORS: in production set CORS_ORIGIN to your Vercel URL(s), comma-separated (e.g. https://app.groupskope.com,https://groupskope.vercel.app).
@@ -15,6 +15,7 @@ app.use(cors(allowed.length ? { origin: (origin, cb) => cb(null, !origin || allo
 app.set("trust proxy", 1); // behind Nginx on EC2
 // Paddle webhook needs the raw body for its signature check, so it's registered before the JSON parser.
 app.post("/api/billing/paddle/webhook", express.raw({ type: "*/*", limit: "1mb" }), paddleWebhook);
+app.post("/api/billing/paypal/webhook", express.raw({ type: "*/*", limit: "1mb" }), paypalWebhook);
 app.use(express.json({ limit: "1mb" })); // profile photos arrive as small data URLs
 app.get("/health", (_req, res) => res.json({ ok: true, service: "groupskope-api" }));
 app.use("/api/auth", authRouter); app.use("/api/organizations", orgRouter);
