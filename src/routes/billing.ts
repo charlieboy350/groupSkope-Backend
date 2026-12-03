@@ -6,7 +6,7 @@ import { balanceMicros, canSpend, usd, walletCfg, post as walletPost, MICROS } f
 import { aiLive, aiProviderLabel } from "../services/ai/AiAgent";
 import { seatCount } from "../services/seats";
 import { getEntitlements } from "../services/access";
-import { providerFor, paypal, paypalCfg, paypalAutopayUrl, linkOf, applyPaypalSubscription, creditTopupCapture, verifyPaypalWebhook,
+import { syncPaypalPayments, providerFor, paypal, paypalCfg, paypalAutopayUrl, linkOf, applyPaypalSubscription, creditTopupCapture, verifyPaypalWebhook,
   handlePaypalEvent, topupAmounts, topupPackId, paypalTopupCreditMicros, pendingOf, paypalEnvFor, PaypalEnv } from "../services/paypal";
 import { appUrl } from "../services/mailer";
 
@@ -46,6 +46,12 @@ billingRouter.get("/overview", async (req: AuthRequest, res) => {
     db("billing_events").where({ "billing_events.organization_id": o }).leftJoin("users", "billing_events.user_id", "users.id")
       .select("billing_events.*", "users.name as user_name").orderBy("billing_events.created_at", "desc").limit(50),
   ]);
+  // Self-heal billing history: an active PayPal subscription with no payment saved in the last 35 days → pull them from PayPal.
+  if (s?.paypal_subscription_id && s.status !== "canceled" && !events.some((e: any) => e.type === "invoice_paid" && new Date(e.created_at).getTime() > Date.now() - 35 * 86400_000)) {
+    const added = await syncPaypalPayments(env, o, s.paypal_subscription_id).catch(e => { console.warn("[paypal] payment sync:", e.message); return 0; });
+    if (added) events.splice(0, events.length, ...await db("billing_events").where({ "billing_events.organization_id": o }).leftJoin("users", "billing_events.user_id", "users.id")
+      .select("billing_events.*", "users.name as user_name").orderBy("billing_events.created_at", "desc").limit(50));
+  }
   const provider = providerFor(env); const pending = pendingOf(s);
   res.json({ provider,
     organizationId: o, entitlements: await getEntitlements(o),
@@ -204,6 +210,7 @@ billingRouter.post("/paypal/confirm", async (req: AuthRequest, res) => {
     const s = await paypal<any>(env, "GET", `/v1/billing/subscriptions/${id}`);
     if (s.custom_id !== o) return res.status(403).json({ error: "This PayPal subscription belongs to another workspace." });
     const result = await applyPaypalSubscription(o, s);
+    if (s.status === "ACTIVE") await syncPaypalPayments(env, o, id).catch(e => console.warn("[paypal] payment sync:", e.message));
     res.json({ status: s.status, result, active: s.status === "ACTIVE" });
   } catch (e) { paypalError(res, e); }
 });

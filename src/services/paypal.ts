@@ -167,6 +167,28 @@ export async function applyPaypalSubscription(orgId: string, s: any, externalId?
 }
 
 /** Credit the AI wallet for a completed PayPal capture of a top-up order. Idempotent on the capture id. */
+/**
+ * Save every completed payment of a PayPal subscription into billing history (idempotent on PayPal's transaction id).
+ * Billing history must not depend on webhooks arriving: this runs on confirm, on subscription webhooks and from the
+ * Billing page when a payment looks missing.
+ */
+export async function syncPaypalPayments(env: PaypalEnv, orgId: string, subscriptionId: string): Promise<number> {
+  const end = new Date(); const start = new Date(end.getTime() - 400 * 86400_000);
+  const r = await paypal<any>(env, "GET", `/v1/billing/subscriptions/${subscriptionId}/transactions?start_time=${start.toISOString()}&end_time=${end.toISOString()}`);
+  const sub = await db("subscriptions").where({ organization_id: orgId }).first("plan_id");
+  let added = 0;
+  for (const t of r.transactions || []) {
+    if (t.status !== "COMPLETED" || !t.id) continue;
+    if (await db("billing_events").where({ organization_id: orgId, type: "invoice_paid", external_id: t.id }).first()) continue;
+    const gross = t.amount_with_breakdown?.gross_amount;
+    await db("billing_events").insert({ id: newId(), organization_id: orgId, type: "invoice_paid", external_id: t.id, status: "paid",
+      to_plan: sub?.plan_id || null, amount_cents: gross?.value != null ? Math.round(Number(gross.value) * 100) : null,
+      currency: String(gross?.currency_code || "USD").toLowerCase(), invoice_number: t.id, ...(t.time ? { created_at: new Date(t.time) } : {}) });
+    added++;
+  }
+  return added;
+}
+
 export async function creditTopupCapture(orgId: string, capture: any): Promise<string> {
   if (capture?.status !== "COMPLETED") return `ignored: capture ${capture?.status}`;
   const amt = capture.amount || {}; if (String(amt.currency_code || "USD").toUpperCase() !== "USD") return "ignored: not USD";
@@ -205,15 +227,18 @@ export async function handlePaypalEvent(env: PaypalEnv, evt: any): Promise<strin
     const fresh = await paypal<any>(env, "GET", `/v1/billing/subscriptions/${r.id}`).catch(() => r);
     if (type === "BILLING.SUBSCRIPTION.PAYMENT.FAILED")
       await event(orgId, "payment_failed", id, { status: "failed", to_plan: planForPaypalPlan(fresh.plan_id) });
-    return applyPaypalSubscription(orgId, fresh, id);
+    const applied = await applyPaypalSubscription(orgId, fresh, id);
+    await syncPaypalPayments(env, orgId, r.id).catch(e => console.warn("[paypal] payment sync:", e.message));
+    return applied;
   }
   if (type === "PAYMENT.SALE.COMPLETED" && r.billing_agreement_id) {
     // A subscription payment (first month or a renewal).
     const cents = Math.round(Number(r.amount?.total || 0) * 100);
     const s = await paypal<any>(env, "GET", `/v1/billing/subscriptions/${r.billing_agreement_id}`).catch(() => null);
     if (s) await applyPaypalSubscription(orgId, s, id);
-    await event(orgId, "invoice_paid", r.id, { status: "paid", to_plan: planForPaypalPlan(s?.plan_id), amount_cents: cents || null,
-      currency: String(r.amount?.currency || "USD").toLowerCase(), invoice_number: r.id });
+    if (!await db("billing_events").where({ organization_id: orgId, type: "invoice_paid", external_id: r.id }).first())
+      await event(orgId, "invoice_paid", r.id, { status: "paid", to_plan: planForPaypalPlan(s?.plan_id), amount_cents: cents || null,
+        currency: String(r.amount?.currency || "USD").toLowerCase(), invoice_number: r.id });
     return `payment ${r.id} received`;
   }
   if (type === "PAYMENT.SALE.REFUNDED" || type === "PAYMENT.SALE.REVERSED" || type === "PAYMENT.CAPTURE.REFUNDED" || type === "PAYMENT.CAPTURE.REVERSED") {
