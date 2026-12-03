@@ -15,14 +15,18 @@ export const appUrl = () => (process.env.APP_URL || "http://localhost:3000").rep
 
 export type Email = { to: string; subject: string; html: string; text: string };
 
+/** Support contact shown at the bottom of every email. */
+export const SUPPORT = { email: "support@nerdstech.co", phone: "+1 559-315-3648", phoneHref: "tel:+15593153648" };
+const textFooter = `\n—\nNeed help? ${SUPPORT.email} · ${SUPPORT.phone}\nGroupSkope by Nerdstech.Co LLC\n`;
+
 /** Send one email. Throws on SES errors so callers can decide (most call it fire-and-forget via sendSafe). */
 export async function sendEmail(m: Email): Promise<void> {
-  if (!emailEnabled()) { console.log(`[email] (not sent — EMAIL_FROM unset) to=${m.to} subject="${m.subject}"\n${m.text}`); return; }
+  if (!emailEnabled()) { console.log(`[email] (not sent — EMAIL_FROM unset) to=${m.to} subject="${m.subject}"\n${m.text}${textFooter}`); return; }
   await ses().send(new SendEmailCommand({
     FromEmailAddress: process.env.EMAIL_FROM,
     Destination: { ToAddresses: [m.to] },
     Content: { Simple: { Subject: { Data: m.subject, Charset: "UTF-8" },
-      Body: { Html: { Data: m.html, Charset: "UTF-8" }, Text: { Data: m.text, Charset: "UTF-8" } } } },
+      Body: { Html: { Data: m.html, Charset: "UTF-8" }, Text: { Data: m.text + textFooter, Charset: "UTF-8" } } } },
   }));
 }
 
@@ -42,7 +46,7 @@ function layout(title: string, bodyHtml: string, cta?: { label: string; url: str
 <tr><td style="font-size:20px;font-weight:700;color:#0f172a;padding-bottom:10px">${esc(title)}</td></tr>
 <tr><td style="font-size:15px;line-height:1.6">${bodyHtml}</td></tr>
 ${button}
-<tr><td style="padding-top:22px;font-size:12px;color:#64748b;border-top:1px solid #e2e8f0;margin-top:18px">GroupSkope · Your support team’s best friend in WhatsApp groups</td></tr>
+<tr><td style="padding-top:22px;font-size:12px;color:#64748b;border-top:1px solid #e2e8f0;margin-top:18px">Need help? <a href="mailto:${SUPPORT.email}" style="color:#008069;text-decoration:none">${SUPPORT.email}</a> · <a href="${SUPPORT.phoneHref}" style="color:#008069;text-decoration:none">${SUPPORT.phone}</a><br>GroupSkope by Nerdstech.Co LLC · Your support team’s best friend in WhatsApp groups</td></tr>
 </table></td></tr></table></body></html>`;
 }
 
