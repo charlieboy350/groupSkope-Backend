@@ -1,4 +1,5 @@
 import { isDisposableEmail, DISPOSABLE_MSG, domainAcceptsMail, NO_MAIL_MSG } from "../lib/disposableEmails";
+import { activity } from "../services/activity";
 import { Router } from "express";
 import crypto from "crypto";
 import bcrypt from "bcryptjs";
@@ -59,6 +60,7 @@ teamRouter.post("/", async (req: AuthRequest, res) => {
   const inviter = (await db("users").where({ id: req.user!.id }).first())?.name || "Your team";
   let invite: { sent: boolean; error?: string } = { sent: true };
   try { await sendMemberInvite(id, inviter); } catch (e: any) { invite = { sent: false, error: String(e?.message || e) }; }
+  activity(o, "member.added", `${name} added to the team as ${role.toLowerCase()}`, { actorId: req.user!.id, refType: "user", refId: id });
   res.status(201).json({ ok: true, id, billing, invite, seats: await seatCount(o) });
 });
 

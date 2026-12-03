@@ -4,6 +4,7 @@ import { getWhatsAppProvider } from "../services/whatsapp";
 import { parsePhones } from "../services/whatsapp/groupUtils";
 import { emitEvent } from "../services/webhooks";
 import { syncGroupMembers } from "../services/contacts";
+import { activity } from "../services/activity";
 import type { GroupInfo, GroupSetting, ParticipantAction } from "../services/whatsapp/types";
 export const groupsRouter = Router(); groupsRouter.use(requireAuth);
 // Normalise snake_case rows to the DTO the web app uses.
@@ -34,7 +35,9 @@ groupsRouter.patch("/:id/select", canManage, async (req: AuthRequest, res) => {
   }
   const n = await db("wa_groups").where({ id: req.params.id, organization_id: orgId, kind: "group" }).update({ selected: !!req.body?.selected, updated_at: new Date() });
   if (!n) return res.status(404).json({ error: "group_not_found" });
-  res.json(groupDTO(await db("wa_groups").where({ id: req.params.id, organization_id: orgId }).first())); // only selected groups feed inbox/campaigns
+  const saved = await db("wa_groups").where({ id: req.params.id, organization_id: orgId }).first();
+  activity(orgId, saved.selected ? "group.selected" : "group.unselected", `Group “${saved.name}” ${saved.selected ? "added to" : "removed from"} the inbox`, { actorId: req.user!.id, refType: "group", refId: saved.id });
+  res.json(groupDTO(saved)); // only selected groups feed inbox/campaigns
 });
 
 // ── Group management (create, members, admins, invite links, settings) ─────

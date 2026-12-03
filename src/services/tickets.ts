@@ -1,4 +1,5 @@
 import { db, newId } from "../lib/db";
+import { activity } from "./activity";
 import { getEntitlements } from "./access";
 import { autoSyncTicket } from "./integrations";
 import { emitEvent } from "./webhooks";
@@ -85,6 +86,7 @@ export async function createTicket(orgId: string, t: NewTicket) {
     } catch (e: any) { if (e?.code !== "23505" || attempt === 4) throw e; row = null; }
   }
   await logEvent(orgId, row.id, "created", t.createdById || null, { data: { source: row.source } });
+  activity(orgId, "ticket.created", `Ticket ${row.number ? `#${row.number} ` : ""}created: ${row.title.slice(0, 120)}`, { actorId: t.createdById || null, refType: "ticket", refId: row.id, data: { source: row.source } });
   const saved = await db("tickets").where({ id: row.id }).first();
   if ((await getEntitlements(orgId)).features.includes("integrations")) autoSyncTicket(orgId, row.id).catch(() => {}); // Slack / ClickUp / Jira
   emitEvent(orgId, "ticket.created", { ticket: publicTicket(saved), source: row.source });
@@ -115,6 +117,9 @@ export async function updateTicket(orgId: string, own: any, p: TicketPatch, acto
     await logEvent(orgId, own.id, type, actorId, { data: { from: from ?? null, to: to ?? null } });
     const k = col === "assignee_id" ? "assigneeId" : col === "sla_due_at" ? "slaDueAt" : col; changed.push(k); previous[k] = from ?? null; }
   const saved = await db("tickets").where({ id: own.id }).first();
+  if (patch.status) activity(orgId, isDone(patch.status) && !isDone(own.status) ? `ticket.${patch.status === "CLOSED" ? "closed" : "resolved"}` : isDone(own.status) && !isDone(patch.status) ? "ticket.reopened" : "ticket.status",
+    `Ticket ${own.number ? `#${own.number} ` : ""}${isDone(patch.status) && !isDone(own.status) ? (patch.status === "CLOSED" ? "closed" : "resolved") : isDone(own.status) && !isDone(patch.status) ? "reopened" : `moved to ${String(patch.status).replace("_", " ").toLowerCase()}`}: ${String(saved.title).slice(0, 120)}`,
+    { actorId, refType: "ticket", refId: own.id, data: { from: own.status, to: patch.status } });
   emitEvent(orgId, "ticket.updated", { ticket: publicTicket(saved), changed, previous, source });
 
   // Just resolved: optionally tell the customer in their group.

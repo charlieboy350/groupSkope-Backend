@@ -5,6 +5,7 @@ import { getEntitlements } from "./access";
 import { readFile } from "../lib/storage";
 import type { OutMedia } from "./whatsapp/types";
 import { queueNextRun } from "./campaignRepeat";
+import { activity } from "./activity";
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
 /** A scheduled campaign more than this late (e.g. the API was down) is marked MISSED instead of posting late. */
@@ -70,6 +71,9 @@ export async function processCampaign(campaignId: string) {
     if (i < deliveries.length - 1) await sleep(delay);
   }
   await db("campaigns").where({ id: campaignId }).update({ status: sent === 0 && failed > 0 ? "FAILED" : "SENT", updated_at: new Date() });
+  const done = await db("campaigns").where({ id: campaignId }).first("organization_id", "title");
+  if (done && sent + failed > 0) activity(done.organization_id, sent === 0 ? "campaign.failed" : "campaign.sent",
+    `“${done.title}” ${sent === 0 ? "failed" : "sent"}: ${sent} delivered${failed ? `, ${failed} failed` : ""}`, { refType: "campaign", refId: campaignId, data: { sent, failed } });
 }
 
 /** Re-queue failed deliveries and send again (also used for "Send now" on drafts / missed / scheduled campaigns). */

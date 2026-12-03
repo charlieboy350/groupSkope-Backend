@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { activity } from "../services/activity";
 import crypto from "crypto";
 import { newCompanySandbox } from "../services/paypal";
 import { TERMS_VERSION } from "../shared";
@@ -265,6 +266,7 @@ authRouter.post("/accept-invite", async (req, res) => {
   });
   const user = await db("users").where({ id: row.user_id }).first();
   if (await orgSuspended(user.organization_id)) return res.status(403).json({ error: SUSPENDED_MSG, code: "account_suspended" });
+  activity(user.organization_id, "member.joined", `${user.name} accepted the invite and joined`, { actorId: user.id, refType: "user", refId: user.id });
   const payload = await pubWithOnboarding(user);
   res.json({ token: signToken(pub(user)), user: payload, onboardingCompleted: payload.onboardingCompleted });
 });

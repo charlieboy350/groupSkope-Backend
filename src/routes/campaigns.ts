@@ -4,6 +4,8 @@ import { getEntitlements, campaignLimitBlock } from "../services/access";
 import { readUpload, uploadedMedia, extOf, MAX_MEDIA_BYTES } from "../services/sendMessage";
 import { putFile } from "../lib/storage";
 import { REPEATS, Repeat, validTz, pendingRun, resumeRun } from "../services/campaignRepeat";
+import { activity } from "../services/activity";
+const groupsWord = (n: number) => `${n} group${n === 1 ? "" : "s"}`;
 export const campaignsRouter = Router(); campaignsRouter.use(requireAuth);
 campaignsRouter.get("/", async (req: AuthRequest, res) => {
   const rows = await db("campaigns").where({ organization_id: req.user!.organizationId }).orderBy("created_at", "desc");
@@ -58,6 +60,9 @@ campaignsRouter.post("/", requireCanSend, async (req: AuthRequest, res) => {
   await db.transaction(async trx => { await trx("campaigns").insert(c);
     await trx("campaign_deliveries").insert(ids.map((groupId: string) => ({ id: newId(), campaign_id: c.id, group_id: groupId }))); });
   if (!scheduledAt && process.env.WHATSAPP_PROVIDER !== "disabled") processCampaign(c.id).catch(() => {}); // send-now: in-process queue (server only)
+  activity(req.user!.organizationId, when ? (repeat !== "none" ? "campaign.repeating" : "campaign.scheduled") : "campaign.sending",
+    when ? `“${title}” ${repeat !== "none" ? `set to repeat ${repeat}` : "scheduled"} for ${groupsWord(ids.length)}` : `“${title}” sending to ${groupsWord(ids.length)}`,
+    { actorId: req.user!.id, refType: "campaign", refId: id, data: { scheduledAt: when, repeat } });
   res.status(201).json(c);
 });
 campaignsRouter.post("/:id/send", requireCanSend, async (req: AuthRequest, res) => {
@@ -65,7 +70,8 @@ campaignsRouter.post("/:id/send", requireCanSend, async (req: AuthRequest, res) 
   if (!c) return res.status(404).json({ error: "not_found" });
   if (c.status === "CANCELLED") return res.status(409).json({ error: "This campaign was cancelled — create a new one to send it." });
   if (process.env.WHATSAPP_PROVIDER === "disabled") return res.status(409).json({ error: "not_connected_yet", detail: "Campaigns are sent by the server — not from local live mode." });
-  sendNow(c.id).catch(() => {}); res.status(202).json({ queued: true });
+  sendNow(c.id).catch(() => {}); activity(c.organization_id, "campaign.resent", `“${c.title}” sent now`, { actorId: req.user!.id, refType: "campaign", refId: c.id });
+  res.status(202).json({ queued: true });
 });
 
 /** Pause a repeating series (its next run waits until resumed). */
@@ -76,6 +82,7 @@ campaignsRouter.post("/:id/pause", requireCanSend, async (req: AuthRequest, res)
   const run = await pendingRun(orgId, c.series_id);
   if (!run || run.status !== "SCHEDULED") return res.status(409).json({ error: "This series has no upcoming run to pause." });
   await db("campaigns").where({ id: run.id, status: "SCHEDULED" }).update({ status: "PAUSED", updated_at: new Date() });
+  activity(orgId, "campaign.paused", `“${c.title}” paused`, { actorId: req.user!.id, refType: "campaign", refId: run.id });
   res.json({ paused: true, id: run.id });
 });
 /** Resume a paused series: the next run is the first slot after now. */
@@ -86,6 +93,7 @@ campaignsRouter.post("/:id/resume", requireCanSend, async (req: AuthRequest, res
   const run = await pendingRun(orgId, c.series_id);
   if (!run || run.status !== "PAUSED") return res.status(409).json({ error: "This series isn't paused." });
   const next = await resumeRun(run);
+  activity(orgId, "campaign.resumed", `“${c.title}” resumed`, { actorId: req.user!.id, refType: "campaign", refId: run.id });
   res.json({ resumed: !!next, nextRunAt: next, ended: !next });
 });
 /** Cancel a scheduled campaign, or stop a repeating series (no more runs; past runs are kept). */
@@ -96,5 +104,6 @@ campaignsRouter.post("/:id/cancel", requireCanSend, async (req: AuthRequest, res
   const q = db("campaigns").where({ organization_id: orgId }).whereIn("status", ["SCHEDULED", "PAUSED"]);
   const n = await (c.series_id ? q.where({ series_id: c.series_id }) : q.where({ id: c.id })).update({ status: "CANCELLED", updated_at: new Date() });
   if (!n) return res.status(409).json({ error: "Nothing scheduled to cancel." });
+  activity(orgId, c.series_id ? "campaign.stopped" : "campaign.cancelled", `“${c.title}” ${c.series_id ? "stopped (no more runs)" : "cancelled"}`, { actorId: req.user!.id, refType: "campaign", refId: c.id });
   res.json({ cancelled: n });
 });

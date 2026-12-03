@@ -1,4 +1,5 @@
 import { clearDirectChatsCache } from "../services/whatsapp/BaileysProvider";
+import { activity } from "../services/activity";
 import { checkLinkedNumber } from "../services/trialGuard";
 import { isVerified, EMAIL_NOT_VERIFIED } from "../services/emailVerification";
 import { isSuperAdmin } from "../middleware/auth";
@@ -114,6 +115,7 @@ whatsappRouter.delete("/numbers/:id", async (req: AuthRequest, res) => {
   if (typeof provider.disconnect === "function") { try { await provider.disconnect(orgId, row.id); } catch { /* best-effort */ } }
   await conns().where({ id: row.id }).update({ status: "DISCONNECTED", qr_payload: null, updated_at: new Date() });
   await db("wa_groups").where({ organization_id: orgId, connection_id: row.id }).update({ selected: false, updated_at: new Date() });
+  activity(orgId, "number.removed", `WhatsApp number ${row.label || (row.phone_number ? `+${String(row.phone_number).replace(/^\+/, "")}` : "")} removed`, { actorId: req.user!.id, refType: "number", refId: row.id });
   res.json({ ok: true });
 });
 
@@ -169,6 +171,7 @@ whatsappRouter.post("/numbers/:id/confirm-scan", async (req: AuthRequest, res) =
     if (!row.label && d.label) await conns().where({ id: row.id }).update({ label: d.label });
   }
   await conns().where({ id: row.id }).update({ status: "CONNECTED", phone_number: phoneNumber, qr_payload: null, updated_at: new Date() });
+  activity(orgId, "number.connected", `WhatsApp number ${phoneNumber ? `+${String(phoneNumber).replace(/^\+/, "")}` : ""}${row.label ? ` (${row.label})` : ""} connected`.replace("  ", " "), { actorId: req.user!.id, refType: "number", refId: row.id });
   // One free trial per WhatsApp number: a number that already trialled elsewhere (and never paid) ends this trial.
   const trialEnded = await checkLinkedNumber(orgId, phoneNumber).catch(e => { console.error("[trial] check failed", e?.message || e); return null; });
   let groupsSynced = 0;
