@@ -1,13 +1,12 @@
 import { db, newId } from "../lib/db";
 import { PLANS, PlanId } from "../shared";
-import { paddleEnabled } from "./paddle";
 import { post as walletPost, MICROS, usd, walletCfg } from "./wallet";
 
 /**
  * PayPal Subscriptions (Core / Pro, per user per month) + one-time AI-wallet top-ups (Orders v2).
  * Nerdstech.Co LLC is the merchant: PayPal only processes the payments.
  *
- * Environment per company, same switch as before (organizations.paddle_sandbox = "test company"):
+ * Environment per company — Superadmin → Organisations → Payments (organizations.paddle_sandbox; the column name is historical):
  *   sandbox    → api-m.sandbox.paypal.com     production → api-m.paypal.com
  * Env (per environment: PAYPAL_SANDBOX_<KEY> and PAYPAL_LIVE_<KEY>):
  *   CLIENT_ID, CLIENT_SECRET   REST app credentials (developer.paypal.com → Apps & Credentials)
@@ -16,7 +15,7 @@ import { post as walletPost, MICROS, usd, walletCfg } from "./wallet";
  * Shared:
  *   PAYPAL_TOPUP_AMOUNTS=10,25,50          AI-wallet packs in USD
  *   PAYPAL_FEE_PERCENT=3.49  PAYPAL_FEE_FIXED_USD=0.49   only for the "≈ credit" estimate; real credit uses PayPal's reported fee
- *   BILLING_PROVIDER=paypal|paddle         optional; default: PayPal whenever it's configured
+ *   PAYPAL_SANDBOX_EMAIL_DOMAINS=          optional: sign-ups from these email domains start in sandbox (default: none)
  */
 export type PaypalEnv = "sandbox" | "production";
 export const PAYPAL_ENVS: PaypalEnv[] = ["sandbox", "production"];
@@ -35,13 +34,20 @@ const apiBase = (env: PaypalEnv) => (env === "production" ? "https://api-m.paypa
 /** Where the customer manages their automatic payments (card / PayPal balance used for the subscription). */
 export const paypalAutopayUrl = (env: PaypalEnv) => (env === "production" ? "https://www.paypal.com/myaccount/autopay/" : "https://www.sandbox.paypal.com/myaccount/autopay/");
 
-export type Provider = "paypal" | "paddle" | null;
-/** Which checkout a company in this environment uses. PayPal wins whenever it's set up (unless BILLING_PROVIDER=paddle). */
-export function providerFor(env: PaypalEnv): Provider {
-  const pp = paypalEnabled(env), pd = paddleEnabled(env);
-  if (process.env.BILLING_PROVIDER === "paddle" && pd) return "paddle";
-  return pp ? "paypal" : pd ? "paddle" : null;
+export type Provider = "paypal" | null;
+/** Online checkout for a company in this environment: PayPal once it's set up, otherwise none (offline / dev billing). */
+export const providerFor = (env: PaypalEnv): Provider => (paypalEnabled(env) ? "paypal" : null);
+
+/** Sandbox (test payments) or production (real payments) for one company. Live by default. */
+export async function paypalEnvFor(orgId: string): Promise<PaypalEnv> {
+  const o = await db("organizations").where({ id: orgId }).first("paddle_sandbox");
+  return o?.paddle_sandbox ? "sandbox" : "production";
 }
+/** Email domains whose sign-ups start in sandbox (optional). */
+export const sandboxEmailDomains = () =>
+  String(process.env.PAYPAL_SANDBOX_EMAIL_DOMAINS ?? "").split(",").map(d => d.trim().toLowerCase().replace(/^@/, "")).filter(Boolean);
+/** Should a NEW company start in sandbox? Only for those email domains — every other company starts live. */
+export const newCompanySandbox = (email?: string | null) => { const d = String(email || "").toLowerCase().split("@")[1]; return !!d && sandboxEmailDomains().includes(d); };
 
 export const topupAmounts = (): number[] =>
   String(process.env.PAYPAL_TOPUP_AMOUNTS || "10,25,50").split(",").map(x => Number(x.trim())).filter(n => Number.isFinite(n) && n >= 1 && n <= 1000);

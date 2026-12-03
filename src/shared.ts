@@ -56,7 +56,7 @@ export interface Entitlements {
   /** false once the trial / paid period is over: no campaigns, replies or AI until they subscribe */ canSend: boolean;
   /** AI robot, automations and voice-note transcripts */ canUseAi: boolean;
   periodEndsAt: string | null; daysLeft: number | null;
-  /** Created without a free trial: must pay (Paddle checkout) before using the app */ awaitingPayment: boolean;
+  /** Created without a free trial: must pay (PayPal checkout) before using the app */ awaitingPayment: boolean;
 }
 type SubLike = { plan_id?: string | null; status?: string | null; current_period_end?: string | Date | null; cancel_at_period_end?: boolean | null } | null | undefined;
 
@@ -70,7 +70,7 @@ export function entitlementsFor(sub: SubLike, now: number = Date.now()): Entitle
   if (!sub) state = "expired";
   else if (status === "awaiting_payment") state = "expired";                  // created without a trial — pay first
   else if (status === "trialing") state = ended || end === null ? "expired" : "trial";
-  else if (status === "past_due") state = "past_due";                       // Paddle is retrying the card — keep working, show a warning
+  else if (status === "past_due") state = "past_due";                       // PayPal is retrying the payment — keep working, show a warning
   else if (status === "canceled" || status === "paused") state = ended || end === null ? "expired" : "active";
   else state = sub.cancel_at_period_end && ended ? "expired" : "active";     // active
   const all = PLANS[planId].features;

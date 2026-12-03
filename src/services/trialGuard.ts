@@ -12,11 +12,11 @@ import { db, newId } from "../lib/db";
 export const phoneHash = (digits: string) => crypto.createHash("sha256").update("groupskope-trial-v1:" + digits).digest("hex"); // same as the migration
 const digitsOf = (phone: string) => String(phone || "").split("@")[0].split(":")[0].replace(/\D/g, "");
 
-/** Has this workspace ever paid (Paddle subscription, or a plan set by the platform admin)? */
+/** Has this workspace ever paid (PayPal subscription, or a plan set by the platform admin)? */
 async function everPaid(orgId: string): Promise<boolean | null> {
   const sub = await db("subscriptions").where({ organization_id: orgId }).first();
   if (!sub) return null; // workspace deleted
-  return !!sub.paddle_subscription_id || !!sub.paypal_subscription_id || !["trialing", "awaiting_payment"].includes(String(sub.status || "trialing"));
+  return !!sub.paypal_subscription_id || !["trialing", "awaiting_payment"].includes(String(sub.status || "trialing"));
 }
 
 /** Keep the paid snapshot current (used once a workspace is deleted). Call when a workspace starts paying. */

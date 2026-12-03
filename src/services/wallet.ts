@@ -1,12 +1,12 @@
 import { db, newId } from "../lib/db";
 
 /**
- * Prepaid AI wallet. Customers top up (Paddle one-time purchase); every Claude call and voice-note
+ * Prepaid AI wallet. Customers top up (one-time PayPal payment); every Claude call and voice-note
  * transcription is debited at the provider's real token / minute cost. AI stops when the balance runs out,
  * so the platform is never billed for usage it hasn't collected money for.
  *
- * Profit: applied once, at top-up — credit = (amount paid − Paddle fee) ÷ (1 + AI_MARKUP_PERCENT/100).
- * With the default 1 %: pay $10 → Paddle keeps ~$1.00 → $9.00 ÷ 1.01 = $8.91 of AI usage.
+ * Profit: applied once, at top-up — credit = (amount paid − PayPal fee) ÷ (1 + AI_MARKUP_PERCENT/100).
+ * With the default 1 %: pay $10 → PayPal keeps ~$0.84 → $9.16 ÷ 1.01 = $9.07 of AI usage (see paypalTopupCreditMicros).
  *
  * Units: micro-dollars (1 USD = 1_000_000). A price of $X per million tokens is exactly X micro-dollars per token.
  */
@@ -15,8 +15,6 @@ const num = (v: string | undefined, d: number) => { const n = Number(v); return 
 
 export const walletCfg = () => ({
   markupPercent: num(process.env.AI_MARKUP_PERCENT, 1),
-  paddleFeePercent: num(process.env.PADDLE_FEE_PERCENT, 5),     // used only when Paddle doesn't report the real fee
-  paddleFeeFixed: num(process.env.PADDLE_FEE_FIXED_USD, 0.5),
   minBalanceUsd: num(process.env.WALLET_MIN_BALANCE_USD, 0.05),  // covers the largest single reply (2k output tokens), so balances never go negative
   sttPerMinute: num(process.env.STT_PRICE_PER_MINUTE_USD, 0.006),
 });
@@ -36,13 +34,6 @@ export const usageCostMicros = (u: Usage) => {
     + (u.cache_read_input_tokens || 0) * p.cacheRead + (u.cache_creation_input_tokens || 0) * p.cacheWrite);
 };
 
-/** Wallet credit (micros) for a top-up. Uses Paddle's real fee/earnings when known, else the configured estimate. */
-export function topupCreditMicros(paidCents: number, earningsCents?: number | null) {
-  const c = walletCfg();
-  const net = earningsCents != null && Number.isFinite(earningsCents) ? earningsCents / 100
-    : Math.max(0, (paidCents / 100) * (1 - c.paddleFeePercent / 100) - c.paddleFeeFixed);
-  return Math.floor((net / (1 + c.markupPercent / 100)) * MICROS);
-}
 export const usd = (micros: number) => micros / MICROS;
 
 async function ensure(orgId: string, trx = db) {

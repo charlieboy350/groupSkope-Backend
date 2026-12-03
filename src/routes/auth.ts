@@ -1,6 +1,6 @@
 import { Router } from "express";
 import crypto from "crypto";
-import { newCompanySandbox } from "../services/paddle";
+import { newCompanySandbox } from "../services/paypal";
 import { TERMS_VERSION } from "../shared";
 import { sendEmail, sendSafe, welcomeEmail, resetPasswordEmail, appUrl } from "../services/mailer";
 import { isDisposableEmail, DISPOSABLE_MSG, domainAcceptsMail, NO_MAIL_MSG } from "../lib/disposableEmails";
@@ -76,7 +76,7 @@ authRouter.post("/register", async (req, res) => {
   const userId = newId();
   const orgId = newId();
   await db.transaction(async trx => {
-    // Test companies (sign-ups from PADDLE_SANDBOX_EMAIL_DOMAINS) pay through Paddle sandbox.
+    // Live payments by default; sign-ups from PAYPAL_SANDBOX_EMAIL_DOMAINS (if set) start in the PayPal sandbox.
     await trx("organizations").insert({ id: orgId, name: orgName || `${name}'s Business`, paddle_sandbox: newCompanySandbox(email) });
     await trx("subscriptions").insert({ id: newId(), organization_id: orgId, plan_id: planId === "pro_40" ? "pro_40" : "core_29",
       current_period_end: new Date(Date.now() + 14 * 86400_000) }); // 14-day trial
@@ -116,7 +116,7 @@ async function replaceableSignup(u: any): Promise<boolean> {
   const [users, linked, paid] = await Promise.all([
     db("users").where({ organization_id: u.organization_id }).count<{ c: string }[]>("id as c"),
     db("whatsapp_connections").where({ organization_id: u.organization_id }).whereNotNull("phone_number").first("id"),
-    db("subscriptions").where({ organization_id: u.organization_id }).where(q => q.whereNotNull("paddle_subscription_id").orWhereNotNull("paypal_subscription_id")).first("id"),
+    db("subscriptions").where({ organization_id: u.organization_id }).whereNotNull("paypal_subscription_id").first("id"),
   ]);
   return Number(users[0].c) === 1 && !linked && !paid;
 }

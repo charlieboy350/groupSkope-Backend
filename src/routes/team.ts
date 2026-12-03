@@ -5,11 +5,10 @@ import bcrypt from "bcryptjs";
 import { db, newId } from "../lib/db";
 import { requireAuth, AuthRequest } from "../middleware/auth";
 import { getEntitlements } from "../services/access";
-import { seatCount, syncPaddleSeats } from "../services/seats";
+import { seatCount, syncSeats } from "../services/seats";
 import { sendMemberInvite, inviteStatus } from "../services/invites";
 import { PLANS, PlanId, TRIAL_MAX_USERS } from "../shared";
-import { paddleEnvFor } from "../services/paddle";
-import { providerFor } from "../services/paypal";
+import { providerFor, paypalEnvFor } from "../services/paypal";
 
 /** Team = the workspace's users. Each user is a paid seat (plans are per user per month); the free trial is owner-only. */
 export const teamRouter = Router();
@@ -28,11 +27,11 @@ teamRouter.get("/", async (req: AuthRequest, res) => {
     users: await Promise.all(users.map(async (u: any) => ({ ...u, invite: u.role === "OWNER" ? null : await inviteStatus(u.id) }))),
     seats: users.length, seatPriceUsd: plan.priceUsd, planName: plan.name, monthlyUsd: users.length * plan.priceUsd,
     state: ent.state, maxUsers: ent.maxUsers, canManage: isOwner(req),
-    paying: !!(sub?.paddle_subscription_id || sub?.paypal_subscription_id) && sub.status !== "canceled", renewsAt: sub?.current_period_end || null,
+    paying: !!sub?.paypal_subscription_id && sub.status !== "canceled", renewsAt: sub?.current_period_end || null,
     // Free trial (no plan chosen yet): the Team tab shows the plans instead of a price.
     trialDaysLeft: ent.state === "trial" ? ent.daysLeft : null, trialEndsAt: ent.state === "trial" ? ent.periodEndsAt : null,
     plans: Object.values(PLANS).map(p => ({ id: p.id, name: p.name, seatPriceUsd: p.priceUsd })),
-    paddleEnabled: !!providerFor(await paddleEnvFor(o)), // any online checkout (PayPal or Paddle)
+    checkoutEnabled: !!providerFor(await paypalEnvFor(o)),
   });
 });
 
@@ -53,10 +52,10 @@ teamRouter.post("/", async (req: AuthRequest, res) => {
   if (await db("users").whereRaw("lower(email) = ?", [email]).where({ organization_id: o }).first()) return res.status(409).json({ error: "That person is already on your team." });
   const id = newId();
   await db("users").insert({ id, organization_id: o, name, email, role, password_hash: await bcrypt.hash(crypto.randomBytes(24).toString("hex"), 10) });
-  // Bill the new seat now; if Paddle refuses, undo so nobody gets a free seat.
+  // Add the seat to the PayPal subscription; if PayPal refuses, undo so nobody gets a free seat.
   let billing: string;
-  try { billing = await syncPaddleSeats(o, "prorated_immediately"); }
-  catch (e: any) { await db("users").where({ id }).del(); return res.status(502).json({ error: "Couldn't add the seat to your subscription: " + String(e?.message || e).replace(/^paddle_\d+:\s*/, "") }); }
+  try { billing = await syncSeats(o); }
+  catch (e: any) { await db("users").where({ id }).del(); return res.status(502).json({ error: "Couldn't add the seat to your subscription: " + String(e?.message || e).replace(/^paypal_\d+:\s*/, "") }); }
   const inviter = (await db("users").where({ id: req.user!.id }).first())?.name || "Your team";
   let invite: { sent: boolean; error?: string } = { sent: true };
   try { await sendMemberInvite(id, inviter); } catch (e: any) { invite = { sent: false, error: String(e?.message || e) }; }
@@ -81,7 +80,7 @@ teamRouter.delete("/:id", async (req: AuthRequest, res) => {
   if (u.role === "OWNER" || u.id === req.user!.id) return res.status(400).json({ error: "The account owner can't be removed." });
   await db("users").where({ id: u.id }).del();
   let billing = "no_subscription"; let warning: string | undefined;
-  try { billing = await syncPaddleSeats(o, "prorated_next_billing_period"); }
+  try { billing = await syncSeats(o); }
   catch (e: any) { warning = "User removed, but the subscription quantity couldn't be updated yet: " + String(e?.message || e); console.error("[seats]", warning); }
   res.json({ ok: true, billing, warning, seats: await seatCount(o) });
 });

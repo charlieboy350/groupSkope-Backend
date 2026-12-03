@@ -28,50 +28,38 @@ See `.env.example` for every variable. The ones that matter in production:
 | `STT_API_KEY` (+ `STT_BASE_URL`, `STT_MODEL`) | voice-note transcription (OpenAI or Groq) |
 | `LLM_PROVIDER` | `bedrock` (Claude on AWS Bedrock, recommended) or `anthropic` (needs `LLM_API_KEY`); empty = free demo mode |
 | `LLM_PRICE_*_PER_MTOK` | what Claude costs you per million tokens — used to charge each workspace's AI wallet |
-| `AI_MARKUP_PERCENT`, `PADDLE_TOPUP_PRICES` | AI wallet: 1% profit after Paddle fees; one-time top-up packs |
+| `AI_MARKUP_PERCENT`, `PAYPAL_TOPUP_AMOUNTS` | AI wallet: 1% profit after PayPal fees; one-time top-up amounts |
 | `INTEGRATIONS_SECRET` | encrypts Slack/ClickUp/Jira tokens stored per workspace (defaults to `JWT_SECRET`) |
-| `PADDLE_*` | monthly subscriptions via Paddle — see **Payments (Paddle)** below |
+| `PAYPAL_*` | monthly subscriptions + top-ups via PayPal — see **Payments (PayPal)** below |
 
-## Payments (Paddle)
-GroupSkope bills **monthly subscriptions** (Core $20, Pro $30) through [Paddle](https://www.paddle.com),
-a merchant of record: Paddle runs checkout, charges the card every month, retries failed payments,
-collects global VAT/sales tax, emails receipts and pays you out. Until the `PADDLE_*` keys are set,
-billing runs in **offline mode** (plan changes are recorded, nobody is charged).
+## Payments (PayPal)
+GroupSkope bills **monthly per-user subscriptions** (Core $20, Pro $30) and **AI-wallet top-ups** through PayPal.
+Nerdstech.Co LLC is the seller; PayPal processes the payments. Until the `PAYPAL_*` keys are set, billing runs in
+**offline mode** on your Mac (plan changes are recorded, nobody is charged); the production server refuses it.
 
-**1. Sandbox first** — create a free account at <https://sandbox-vendors.paddle.com> (test cards, no real money).
+**Sandbox or live per organisation** — Superadmin → Organisations → *Payments*: **Live** (default, real payments) or
+**Sandbox** (PayPal test accounts, nobody is charged). A company with a running subscription can't be switched.
 
-**2. Products & prices** — Catalog → Products → *New product* "GroupSkope Core" with a **recurring monthly**
-price of **$20**, and "GroupSkope Pro" at **$30/month**. Copy each price id (`pri_…`).
-
-**3. Keys** — Developer tools → Authentication:
-- **API key** → `PADDLE_API_KEY` (server only, keep secret)
-- **Client-side token** → `PADDLE_CLIENT_TOKEN` (public, used by the checkout in the browser)
-
-**4. Webhook** — Developer tools → Notifications → *New destination*:
-- URL: `https://api.yourdomain.com/api/billing/paddle/webhook` (must be public HTTPS; for local testing use a tunnel such as `cloudflared tunnel --url http://localhost:4000`)
-- Events: `subscription.created`, `subscription.activated`, `subscription.updated`, `subscription.canceled`,
-  `subscription.past_due`, `transaction.completed`, `transaction.payment_failed`
-- Copy the **secret key** → `PADDLE_WEBHOOK_SECRET`
-
-**5. Default payment link** — Checkout → Checkout settings: set it to your frontend URL (Paddle requires one before checkout opens).
-
-**6. `.env`** then restart the API:
+**1. Keys** — developer.paypal.com → Apps & Credentials, one REST app in **Sandbox** and one in **Live**
+(under the Nerdstech.Co LLC business account):
 ```
-PADDLE_ENV=sandbox
-PADDLE_API_KEY=…
-PADDLE_CLIENT_TOKEN=test_…
-PADDLE_WEBHOOK_SECRET=pdl_ntfset_…
-PADDLE_PRICE_CORE=pri_…
-PADDLE_PRICE_PRO=pri_…
+PAYPAL_SANDBOX_CLIENT_ID=…   PAYPAL_SANDBOX_CLIENT_SECRET=…
+PAYPAL_LIVE_CLIENT_ID=…      PAYPAL_LIVE_CLIENT_SECRET=…
 ```
-Test in Settings → Billing → *Subscribe* with card `4242 4242 4242 4242`, any future expiry, any CVC.
+**2. Plans + webhook** — creates the GroupSkope product, the Core / Pro monthly plans (quantity = users) and the webhook
+(`https://api.groupskope.com/api/billing/paypal/webhook`, override with `PAYPAL_WEBHOOK_URL`), and writes the ids to `.env`:
+```
+npm run paypal:setup -- sandbox --write
+npm run paypal:setup -- live --write
+```
+**3. Restart the API.** Test with an organisation on *Sandbox*: Settings → Billing → choose a plan → log in on PayPal with a
+sandbox **personal** account (developer.paypal.com → Sandbox accounts).
 
-**7. Go live** — repeat steps 2–5 in the live dashboard (<https://vendors.paddle.com>) after Paddle approves your
-account/website, set `PADDLE_ENV=production` with the live keys and price ids, restart.
-
-How it works: checkout opens in the browser with the org id as `custom_data`; Paddle's webhook (signature-verified,
-idempotent on event id) creates/updates the subscription, plan, renewal date and billing history. Upgrades/downgrades
-are prorated immediately; cancellations take effect at the end of the paid month; the customer portal handles cards and invoices.
+How it works: the API creates the subscription (custom_id = organisation id) and sends the owner to PayPal's approval page;
+on return it re-reads the subscription from PayPal. Webhooks (verified with PayPal, idempotent on event id) keep renewals,
+failed payments, cancellations and refunds in sync. Plan and seat changes use PayPal's *revise* — the owner approves them in
+PayPal and the new amount applies from the next billing date. Cancelling stops future payments; access lasts until the
+paid period ends. Customers change their card / PayPal balance in PayPal (Settings → Payments → Automatic payments).
 
 ## Pro features (how they behave)
 - **AI robot** (`src/services/ai/AiAgent.ts`, `src/services/automationEngine.ts`): Claude answers group questions only from the
@@ -91,14 +79,13 @@ Claude reply, robot test and voice-note transcript is charged from it at the mod
 When the balance drops below `WALLET_MIN_BALANCE_USD` ($0.05, enough for the largest single reply) the AI pauses — the
 rest of the app keeps working — so you are never billed for AI you haven't been paid for.
 
-- **Profit = 1% after fees.** Credit per top-up = (amount paid − Paddle's fee) ÷ 1.01, using the real fee Paddle reports in
-  the webhook. Example: $10 → Paddle keeps ~$1.00 → **$8.91** of AI usage; you keep $0.09 (1%).
-- **Top-up packs:** in Paddle, create a product "GroupSkope AI credits" with **one-time** prices ($10 / $25 / $50) and set
-  `PADDLE_TOPUP_PRICES=pri_a:10,pri_b:25,pri_c:50`. Each Paddle transaction can only credit once (webhook retries are safe).
+- **Profit = 1% after fees.** Credit per top-up = (amount paid − PayPal's fee) ÷ 1.01, using the net amount PayPal reports
+  on the capture. Example: $10 → PayPal keeps ~$0.84 → **$9.07** of AI usage.
+- **Top-up amounts:** `PAYPAL_TOPUP_AMOUNTS=10,25,50` (one-time PayPal orders). Each capture can only credit once.
 - **Prices you pay:** set `LLM_PRICE_INPUT/OUTPUT/CACHE_READ/CACHE_WRITE_PER_MTOK` to your provider's prices (Bedrock: the AWS
   pricing page for your region; regional endpoints are 10% above global). If these are too low you lose money on AI.
 - Ledger: `wallet_transactions` (tokens, model, cost per call). Platform admin can credit or debit a workspace:
-  `POST /api/admin/orgs/:id/wallet {amountUsd, reason}`. In development without Paddle, Billing shows "Add $5 test credit".
+  `POST /api/admin/orgs/:id/wallet {amountUsd, reason}`. In development without PayPal keys, Billing shows "Add $5 test credit".
 
 ## AWS setup (Bedrock for Claude + EC2)
 1. **Account hygiene** (once): turn on MFA for the root user, create an admin user in IAM Identity Center and stop using root,
