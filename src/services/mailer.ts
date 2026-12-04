@@ -50,6 +50,20 @@ ${button}
 </table></td></tr></table></body></html>`;
 }
 
+/** To support: a report sent from the app's "Report an issue". */
+export function feedbackEmail(o: { ref: string; kind: string; message: string; wantsCall: boolean; phone: string | null; area: string | null; page: string | null;
+  user: string; email: string; company: string }): Pick<Email, "subject" | "html" | "text"> {
+  const label = o.kind === "payment" ? "Payment issue" : o.kind === "feedback" ? "Feedback" : "Issue";
+  const call = o.wantsCall ? `Wants a call back: ${o.phone}` : "No call requested";
+  const lines = [`From: ${o.user} <${o.email}>`, `Company: ${o.company}`, `Area: ${o.area || "—"} (${o.page || "—"})`, call];
+  return {
+    subject: `${o.wantsCall ? "📞 " : ""}[${label} #${o.ref}] ${o.company || o.email}: ${o.message.slice(0, 60)}`,
+    html: layout(`${label} #${o.ref}`, `<p>${lines.map(esc).join("<br>")}</p><p style="white-space:pre-wrap;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:12px">${esc(o.message)}</p>`,
+      { label: "Open in the admin portal", url: `${appUrl()}/admin/feedback` }),
+    text: `${label} #${o.ref}\n${lines.join("\n")}\n\n${o.message}\n\n${appUrl()}/admin/feedback`,
+  };
+}
+
 export function welcomeEmail(name: string): Pick<Email, "subject" | "html" | "text"> {
   const url = `${appUrl()}/onboarding`;
   return {
