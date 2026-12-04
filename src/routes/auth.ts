@@ -47,13 +47,18 @@ export const onboardingState = async (organizationId: string) => {
 };
 /** User payload enriched with onboarding state (fields live both on `user` and at response top level). */
 const pubWithOnboarding = async (u: any) => ({ ...pub(u), ...profile(u), ...(await onboardingState(u.organization_id)), entitlements: await getEntitlements(u.organization_id), trialBlocked: await trialBlock(u.organization_id),
-  organizationName: (await db("organizations").where({ id: u.organization_id }).first("name"))?.name || null,
+  ...(await orgBrand(u.organization_id)),
   workspaces: await workspacesOf(u) });
+/** Company name and logo for the sidebar. Reads the row whole so it works before the logo migration has run. */
+async function orgBrand(orgId: string) {
+  const o = await db("organizations").where({ id: orgId }).first();
+  return { organizationName: o?.name || null, organizationLogo: o?.logo_url || null };
+}
 /** Every workspace this email is on (one account per workspace) — the top-right menu switches between them. */
 async function workspacesOf(u: any) {
   const accounts = await db("users as u").join("organizations as o", "o.id", "u.organization_id")
-    .whereRaw("lower(u.email) = lower(?)", [u.email]).orderBy("o.name", "asc").select("u.organization_id", "u.role", "o.name");
-  return accounts.map((a: any) => ({ organizationId: a.organization_id, name: a.name, role: a.role, current: a.organization_id === u.organization_id }));
+    .whereRaw("lower(u.email) = lower(?)", [u.email]).orderBy("o.name", "asc").select("u.organization_id", "u.role", "o.name", db.raw("to_jsonb(o) ->> 'logo_url' as logo_url"));
+  return accounts.map((a: any) => ({ organizationId: a.organization_id, name: a.name, logoUrl: a.logo_url || null, role: a.role, current: a.organization_id === u.organization_id }));
 }
 /** Persist the PLATFORM_ADMIN promotion so the role is visible in the DB / admin user list. */
 const promoteIfAllowlisted = async (u: any) => {
