@@ -4,7 +4,9 @@ export interface QuoteRef { waMessageId: string; fromMe: boolean; participant?: 
 export interface OutMedia { kind: "image" | "video" | "audio" | "document"; data: Buffer; mime: string; fileName?: string | null;
   /** Recorded voice note: sent as a WhatsApp voice message (OGG/Opus, ptt). */ voice?: boolean; seconds?: number | null }
 export interface SendExtra { quoted?: QuoteRef | null; media?: OutMedia | null }
-export interface DiscoveredGroup { waGroupId: string; name: string; participantCount: number }
+/** myRole: the linked number's place in the group — "creator" (made it), "admin" or "member"; null when WhatsApp didn't say. */
+export type GroupRole = "creator" | "admin" | "member";
+export interface DiscoveredGroup { waGroupId: string; name: string; participantCount: number; myRole?: GroupRole | null }
 /** One WhatsApp number = one connection row = one linked-device session. A workspace can have several. */
 export interface WhatsAppProvider extends GroupAdmin {
   name: string;

@@ -140,9 +140,13 @@ whatsappRouter.get("/numbers/:id/status", async (req: AuthRequest, res) => {
 
 async function syncGroups(orgId: string, connectionId: string) {
   const discovered = await getWhatsAppProvider().listGroups(orgId, connectionId);
-  for (const g of discovered) await db("wa_groups").insert({ id: newId(), organization_id: orgId, connection_id: connectionId,
-      wa_group_id: g.waGroupId, name: g.name, participant_count: g.participantCount })
-    .onConflict(["connection_id", "wa_group_id"]).merge({ name: g.name, participant_count: g.participantCount, left_at: null, updated_at: new Date() });
+  const hasRole = await db.schema.hasColumn("wa_groups", "my_role"); // before `npm run db:migrate:prod`, sync without it
+  for (const g of discovered) {
+    const role = hasRole && g.myRole ? { my_role: g.myRole } : {};
+    await db("wa_groups").insert({ id: newId(), organization_id: orgId, connection_id: connectionId,
+      wa_group_id: g.waGroupId, name: g.name, participant_count: g.participantCount, ...role })
+    .onConflict(["connection_id", "wa_group_id"]).merge({ name: g.name, participant_count: g.participantCount, left_at: null, updated_at: new Date(), ...role });
+  }
   // Groups this number is no longer in (left or removed on the phone): hide them, keep their history.
   await db("wa_groups").where({ organization_id: orgId, connection_id: connectionId, kind: "group" }).whereNull("left_at")
     .whereNotIn("wa_group_id", discovered.map(g => g.waGroupId)).update({ left_at: new Date(), selected: false, updated_at: new Date() });

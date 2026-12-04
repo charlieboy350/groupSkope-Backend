@@ -8,7 +8,7 @@ import { activity } from "../services/activity";
 import type { GroupInfo, GroupSetting, ParticipantAction } from "../services/whatsapp/types";
 export const groupsRouter = Router(); groupsRouter.use(requireAuth);
 // Normalise snake_case rows to the DTO the web app uses.
-export const groupDTO = (g: any) => ({ ...g, waGroupId: g.wa_group_id, participantCount: g.participant_count, connectionId: g.connection_id,
+export const groupDTO = (g: any) => ({ ...g, waGroupId: g.wa_group_id, participantCount: g.participant_count, connectionId: g.connection_id, myRole: g.my_role || null,
   number: g.number_id ? { id: g.number_id, label: g.number_label || null, phoneNumber: g.number_phone || null } : undefined });
 /** Groups of every linked number (or one: ?connectionId=…), each tagged with its number. Removed numbers' groups and groups we left are hidden. */
 groupsRouter.get("/", async (req: AuthRequest, res) => {
@@ -106,6 +106,7 @@ groupsRouter.post("/", canManage, requireCanSend, async (req: AuthRequest, res) 
       description: description || null, participant_count: info.members.length, selected: selectable })
       .onConflict(["connection_id", "wa_group_id"]).merge({ name: info.name, participant_count: info.members.length, left_at: null, updated_at: new Date() });
     const row = await db("wa_groups").where({ connection_id: conn.id, wa_group_id: info.waGroupId }).first();
+    if ("my_role" in row) await db("wa_groups").where({ id: row.id }).update({ my_role: "creator" }); // made here, so this number created it
     await syncGroupMembers(orgId, row.id, info.members).catch(() => {});
     let inviteLink: string | null = null;
     if (results.some(r => !r.ok)) inviteLink = await wa.getInviteLink(orgId, conn.id, info.waGroupId).catch(() => null); // for people who couldn't be added

@@ -520,11 +520,15 @@ export class BaileysWhatsAppProvider implements WhatsAppProvider {
     const s = await this.ensureSession(orgId, connectionId, 8000);
     if (s.status !== "connected" || !s.socket) throw new Error("not_connected_yet: WhatsApp session is not connected — cannot sync groups.");
     const groups = await s.socket.groupFetchAllParticipating();
-    return Object.values(groups).map((g: any) => ({
-      waGroupId: g.id,
-      name: g.subject || g.id,
-      participantCount: Array.isArray(g.participants) ? g.participants.length : 0,
-    }));
+    const sock = s.socket; const bare = (j?: string | null) => String(j || "").split("@")[0].split(":")[0];
+    const mine = new Set([sock.user?.id, (sock.user as any)?.lid].filter(Boolean).map((j: any) => bare(j)));
+    return Object.values(groups).map((g: any) => {
+      // Creator: the group's owner is this number (by phone jid or by LID). Otherwise our participant entry says admin or not.
+      const owner = [g.owner, g.ownerPn, g.owner_pn].filter(Boolean).map(bare);
+      const me = (g.participants || []).find((p: any) => [p.id, p.jid, p.lid, p.phoneNumber].filter(Boolean).some((j: string) => mine.has(bare(j))));
+      const myRole = owner.some(o => mine.has(o)) ? "creator" : me ? (me.admin ? "admin" : "member") : null;
+      return { waGroupId: g.id, name: g.subject || g.id, participantCount: Array.isArray(g.participants) ? g.participants.length : 0, myRole } as const;
+    });
   }
 
   async sendToGroup(orgId: string, connectionId: string, waGroupId: string, body: string, extra: SendExtra = {}): Promise<{ waMessageId: string }> {
