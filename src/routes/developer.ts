@@ -53,6 +53,11 @@ developerRouter.post("/webhooks", async (req: AuthRequest, res) => {
   await db("webhooks").insert(row); clearWebhookCache(o);
   res.status(201).json({ webhook: hookDTO(await own({ ...req, params: { id: row.id } } as any, "webhooks")), secret });
 });
+/** Just the webhooks (also GET /api/v1/webhooks). */
+developerRouter.get("/webhooks", async (req: AuthRequest, res) => {
+  const hooks = await db("webhooks").where({ organization_id: req.user!.organizationId }).orderBy("created_at", "desc");
+  res.json({ data: hooks.map(hookDTO), events: WEBHOOK_EVENTS });
+});
 developerRouter.patch("/webhooks/:id", async (req: AuthRequest, res) => {
   const h = await own(req, "webhooks"); if (!h) return res.status(404).json({ error: "Webhook not found." });
   const patch: any = { updated_at: new Date() };

@@ -44,7 +44,11 @@ export async function requireApiKey(req: AuthRequest & { apiKey?: any }, res: Re
   const rl = rateLimit(k.id, "requests");
   if (!rl.ok) { res.setHeader("Retry-After", String(rl.retryAfter)); return fail(res, 429, "rate_limited", `Too many requests — limit is ${LIMITS.requests} per minute.`, { retryAfter: rl.retryAfter }); }
   req.apiKey = k;
-  req.user = { id: k.created_by_id, organizationId: k.organization_id, email: `api-key:${k.prefix}`, role: "ADMIN" };
+  // A key acts like an admin of the workspace. Keys made by the workspace owner also get the owner-only group
+  // powers (select groups, create groups, change members/settings), the same as in the app.
+  const creator = k.created_by_id ? await db("users").where({ id: k.created_by_id, organization_id: k.organization_id }).first("role") : null;
+  const role = creator && ["OWNER", "PLATFORM_ADMIN"].includes(creator.role) ? "OWNER" : "ADMIN";
+  req.user = { id: k.created_by_id, organizationId: k.organization_id, email: `api-key:${k.prefix}`, role };
   if (!k.last_used_at || Date.now() - new Date(k.last_used_at).getTime() > 60_000)
     db("api_keys").where({ id: k.id }).update({ last_used_at: new Date() }).catch(() => {});
   next();

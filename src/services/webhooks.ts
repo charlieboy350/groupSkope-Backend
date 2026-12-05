@@ -19,6 +19,8 @@ export const WEBHOOK_EVENTS = {
   "chat.assigned": "A chat was assigned to a teammate (or unassigned) — by hand, automatically or by replying first",
   "group.created": "A WhatsApp group was created from groupSkope or the API",
   "group.members_changed": "People joined, left, were added/removed or made/removed as admins",
+  "campaign.sent": "A campaign finished sending (with how many groups it reached and how many failed)",
+  "contact.created": "A new person was added to Contacts (they messaged or joined a group you manage)",
 } as const;
 export type WebhookEvent = keyof typeof WEBHOOK_EVENTS | "ping";
 export const isWebhookEvent = (e: string): e is keyof typeof WEBHOOK_EVENTS => e in WEBHOOK_EVENTS;

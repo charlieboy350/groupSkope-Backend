@@ -17,6 +17,7 @@ groupsRouter.get("/", async (req: AuthRequest, res) => {
     .select("wa_groups.*", "c.id as number_id", "c.label as number_label", "c.phone_number as number_phone").orderBy("wa_groups.name");
   if (req.query.connectionId) q = q.where("wa_groups.connection_id", String(req.query.connectionId));
   if (req.query.include !== "direct") q = q.where("wa_groups.kind", "group"); // the inbox also lists 1:1 chats
+  if (req.query.selected === "true" || req.query.selected === "1") q = q.where("wa_groups.selected", true); // public API: only the managed ones
   res.json((await q).map(groupDTO));
 });
 /** Trial workspaces may only have TRIAL_MAX_GROUPS selected groups. */

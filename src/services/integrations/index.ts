@@ -1,13 +1,14 @@
 import crypto from "crypto";
 import { db } from "../../lib/db";
+import { testHubspot, upsertTicket, recordTicketLink, runHubspotSync, withHubspotLock, HubspotSettings } from "./hubspot";
 
 /**
  * Real ticket sync to Slack / ClickUp / Jira. Per-workspace credentials live in integration_configs.config;
  * secret fields are encrypted at rest (AES-256-GCM, key from INTEGRATIONS_SECRET or JWT_SECRET) and never
  * returned to the browser.
  */
-export type Provider = "SLACK" | "CLICKUP" | "JIRA";
-export const PROVIDERS: Provider[] = ["SLACK", "CLICKUP", "JIRA"];
+export type Provider = "SLACK" | "CLICKUP" | "JIRA" | "HUBSPOT";
+export const PROVIDERS: Provider[] = ["SLACK", "CLICKUP", "JIRA", "HUBSPOT"];
 
 /** Fields each provider accepts; `secret` fields are encrypted and masked. */
 export const FIELDS: Record<Provider, { key: string; label: string; secret?: boolean; required?: boolean; placeholder?: string }[]> = {
@@ -26,6 +27,21 @@ export const FIELDS: Record<Provider, { key: string; label: string; secret?: boo
     { key: "apiToken", label: "API token", secret: true, required: true },
     { key: "projectKey", label: "Project key", required: true, placeholder: "SUP" },
     { key: "issueType", label: "Issue type", placeholder: "Task" },
+  ],
+  HUBSPOT: [
+    { key: "accessToken", label: "Private app access token", secret: true, required: true, placeholder: "pat-na1-…" },
+    { key: "pipelineId", label: "Ticket pipeline ID", placeholder: "0 (Support pipeline)" },
+    { key: "openStage", label: "Stage for open tickets", placeholder: "1 (New)" },
+    { key: "inProgressStage", label: "Stage for in-progress tickets", placeholder: "3 (Waiting on us)" },
+    { key: "doneStage", label: "Stage for resolved/closed tickets", placeholder: "4 (Closed)" },
+  ],
+};
+/** On/off options besides autoSync ("Send every new ticket automatically"). Off unless set, except where noted. */
+export const TOGGLES: Record<Provider, { key: string; label: string }[]> = {
+  SLACK: [], CLICKUP: [], JIRA: [],
+  HUBSPOT: [
+    { key: "syncContacts", label: "Add contacts from managed groups and chats to HubSpot" },
+    { key: "logMessages", label: "Log WhatsApp messages as notes on the HubSpot contact" },
   ],
 };
 
@@ -47,6 +63,7 @@ const parseCfg = (raw: any) => (typeof raw === "string" ? JSON.parse(raw || "{}"
 /** Merge a config update: blank secret fields keep the stored value; secrets are encrypted. */
 export function mergeConfig(provider: Provider, stored: any, incoming: Record<string, unknown>) {
   const prev = parseCfg(stored); const next: Record<string, unknown> = { autoSync: !!incoming.autoSync };
+  for (const t of TOGGLES[provider]) next[t.key] = !!incoming[t.key];
   for (const f of FIELDS[provider]) {
     const v = typeof incoming[f.key] === "string" ? String(incoming[f.key]).trim() : "";
     if (f.secret) next[f.key] = v ? encrypt(v) : prev[f.key] || "";
@@ -57,6 +74,7 @@ export function mergeConfig(provider: Provider, stored: any, incoming: Record<st
 /** Config safe to send to the browser: secrets replaced by "••••last4". */
 export function publicConfig(provider: Provider, stored: any) {
   const c = parseCfg(stored); const out: Record<string, unknown> = { autoSync: !!c.autoSync };
+  for (const t of TOGGLES[provider]) out[t.key] = !!c[t.key];
   for (const f of FIELDS[provider]) {
     if (f.secret) { let plain = ""; try { plain = c[f.key] ? decrypt(c[f.key]) : ""; } catch { plain = ""; } out[f.key] = plain ? `••••${plain.slice(-4)}` : ""; }
     else out[f.key] = c[f.key] || "";
@@ -68,6 +86,8 @@ function secrets(provider: Provider, stored: any): Record<string, string> {
   for (const f of FIELDS[provider]) out[f.key] = f.secret ? (c[f.key] ? decrypt(c[f.key]) : "") : (c[f.key] || "");
   return out;
 }
+const hubspotSettings = (stored: any): HubspotSettings => { const c = parseCfg(stored); const s = secrets("HUBSPOT", stored);
+  return { ...s, accessToken: s.accessToken, autoSync: !!c.autoSync, syncContacts: !!c.syncContacts, logMessages: !!c.logMessages }; };
 export function missingFields(provider: Provider, stored: any): string[] {
   const s = secrets(provider, stored);
   if (provider === "SLACK") return s.webhookUrl || (s.botToken && s.channel) ? [] : ["webhook URL (or bot token + channel)"];
@@ -94,7 +114,7 @@ type TicketLike = { id: string; title: string; description?: string | null; prio
 const describe = (t: TicketLike) => [t.description, t.messageBody ? `WhatsApp message${t.senderName ? ` from ${t.senderName}` : ""}${t.groupName ? ` in "${t.groupName}"` : ""}:\n"${t.messageBody}"` : "", `Priority: ${t.priority || "MEDIUM"} · GroupSkope ticket ${t.id.slice(0, 8)}`].filter(Boolean).join("\n\n");
 
 /** Push one ticket to a provider. Returns { externalId, url }. */
-export async function pushTicket(provider: Provider, stored: any, t: TicketLike): Promise<{ externalId: string; url: string | null }> {
+export async function pushTicket(provider: Exclude<Provider, "HUBSPOT">, stored: any, t: TicketLike): Promise<{ externalId: string; url: string | null }> {
   const s = secrets(provider, stored); const miss = missingFields(provider, stored);
   if (miss.length) throw new Error(`not_configured: missing ${miss.join(", ")}`);
   if (provider === "SLACK") {
@@ -120,6 +140,7 @@ export async function pushTicket(provider: Provider, stored: any, t: TicketLike)
 export async function testConnection(provider: Provider, stored: any): Promise<string> {
   const s = secrets(provider, stored); const miss = missingFields(provider, stored);
   if (miss.length) throw new Error(`not_configured: missing ${miss.join(", ")}`);
+  if (provider === "HUBSPOT") return testHubspot(hubspotSettings(stored));
   if (provider === "SLACK") {
     if (s.webhookUrl) { await call(s.webhookUrl, { method: "POST", json: { text: ":white_check_mark: GroupSkope is connected — new tickets will be posted here." } }, "SLACK"); return "Posted a test message to your Slack channel."; }
     const r = await call("https://slack.com/api/auth.test", { method: "POST", headers: { Authorization: `Bearer ${s.botToken}` }, json: {} }, "SLACK");
@@ -139,6 +160,12 @@ export async function testConnection(provider: Provider, stored: any): Promise<s
 export async function syncTicket(organizationId: string, provider: Provider, ticketId: string) {
   const cfg = await db("integration_configs").where({ organization_id: organizationId, provider }).first();
   if (!cfg?.enabled) throw new Error(`${provider} integration is not enabled`);
+  if (provider === "HUBSPOT") { // create or update (HubSpot keeps one ticket per GroupSkope ticket)
+    const miss = missingFields(provider, cfg.config); if (miss.length) throw new Error(`not_configured: missing ${miss.join(", ")}`);
+    const { externalId, url } = await withHubspotLock(organizationId, () => upsertTicket(organizationId, hubspotSettings(cfg.config), ticketId, describe));
+    await recordTicketLink(organizationId, ticketId, externalId, url);
+    return db("tickets").where({ id: ticketId, organization_id: organizationId }).first();
+  }
   const t = await db("tickets").where({ "tickets.id": ticketId, "tickets.organization_id": organizationId })
     // Joins scoped to the ticket's workspace: never send another workspace's message to Slack / ClickUp / Jira.
     .leftJoin("messages", function () { this.on("tickets.message_id", "messages.id").andOn("messages.organization_id", "tickets.organization_id"); })
@@ -164,4 +191,32 @@ export async function autoSyncTicket(organizationId: string, ticketId: string) {
     catch (e: any) { results[c.provider] = String(e?.message || e); console.error(`[integrations] auto-sync ${c.provider} failed:`, e?.message || e); }
   }
   return results;
+}
+
+/** Sync one workspace's HubSpot now ("Sync now" button). */
+export async function syncHubspotNow(organizationId: string) {
+  const cfg = await db("integration_configs").where({ organization_id: organizationId, provider: "HUBSPOT" }).first();
+  if (!cfg?.enabled) throw new Error("Turn HubSpot on first.");
+  const miss = missingFields("HUBSPOT", cfg.config); if (miss.length) throw new Error(`Fill in: ${miss.join(", ")}`);
+  return runHubspotSync(cfg, hubspotSettings(cfg.config), describe);
+}
+
+let hubspotWorker = false;
+/** Background HubSpot sync for every workspace that turned it on (Pro). Started with the other background jobs. */
+export function startHubspotWorker(everyMs = 3 * 60_000) {
+  if (hubspotWorker) return; hubspotWorker = true;
+  let running = false;
+  const tick = async () => {
+    if (running) return; running = true;
+    try {
+      const cfgs = await db("integration_configs").where({ provider: "HUBSPOT", enabled: true });
+      const { getEntitlements } = await import("../access");
+      for (const c of cfgs) {
+        if (missingFields("HUBSPOT", c.config).length) continue;
+        if (!(await getEntitlements(c.organization_id)).features.includes("integrations")) continue;
+        await runHubspotSync(c, hubspotSettings(c.config), describe).catch(e => console.error(`[hubspot] ${String(c.organization_id).slice(0, 8)}:`, e?.message || e));
+      }
+    } catch (e: any) { console.error("[hubspot] worker:", e?.message || e); } finally { running = false; }
+  };
+  setInterval(tick, everyMs).unref(); setTimeout(tick, 30_000).unref();
 }

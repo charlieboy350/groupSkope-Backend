@@ -11,3 +11,16 @@ export const publicTicket = (t: any) => ({
   id: t.id, number: t.number ?? null, title: t.title, description: t.description || null, status: t.status, priority: t.priority,
   assigneeId: t.assignee_id || null, messageId: t.message_id || null, slaDueAt: t.sla_due_at || null,
   slaBreachedAt: t.sla_breached_at || null, resolvedAt: t.resolved_at || null, source: t.source || null, createdAt: t.created_at || null, updatedAt: t.updated_at || null });
+
+/** A campaign as the API and webhooks describe it. `deliveries` (one per group) when loaded. */
+export const publicCampaign = (c: any, deliveries?: any[]) => ({
+  id: c.id, title: c.title, body: c.body || "", status: c.status, scheduledAt: c.scheduled_at || null, throttlePerMinute: c.throttle_per_minute ?? null,
+  repeat: c.repeat || "none", repeatUntil: c.repeat_until || null, seriesId: c.series_id || null,
+  media: c.media_type ? { type: c.media_type, mime: c.media_mime || null, name: c.media_name || null } : null,
+  createdAt: c.created_at || null, updatedAt: c.updated_at || null,
+  ...(deliveries ? { deliveries: deliveries.map((d: any) => ({ groupId: d.group_id, groupName: d.group_name ?? null, status: d.status, sentAt: d.sent_at || null, error: d.error || null })) } : {}) });
+
+/** A contact as the API and webhooks describe it. */
+export const publicContact = (c: any) => ({
+  id: c.id, name: c.name || null, phone: c.phone || null, waId: c.wa_id, notes: c.notes || null, tags: Array.isArray(c.tags) ? c.tags : [],
+  lastMessageAt: c.last_message_at || null, createdAt: c.created_at || null });

@@ -1,5 +1,7 @@
 import { db, newId } from "../lib/db";
 import type { GroupMember } from "./whatsapp/types";
+import { emitEvent } from "./webhooks";
+import { publicContact } from "./publicDTO";
 
 /**
  * Contacts directory: everyone in the workspace's groups. Filled from group member lists (when a group's
@@ -17,8 +19,12 @@ export async function upsertContact(orgId: string, waId: string, info: { name?: 
     .onConflict(["organization_id", "wa_id"]).merge({
       name: db.raw("COALESCE(EXCLUDED.name, contacts.name)"), phone: db.raw("COALESCE(EXCLUDED.phone, contacts.phone)"),
       last_message_at: db.raw("GREATEST(EXCLUDED.last_message_at, contacts.last_message_at)"), updated_at: new Date() })
-    .returning("id");
-  return (row[0] as any)?.id ?? row[0] ?? null;
+    // xmax = 0 only for a freshly inserted row: tells a new contact from an update.
+    .returning(["id", db.raw("(xmax = 0) AS inserted") as any]);
+  const r: any = row[0]; const id = r?.id ?? null;
+  if (id && r.inserted) emitEvent(orgId, "contact.created", { contact: publicContact({ id, organization_id: orgId, wa_id: wa, name: info.name || null, phone: phoneOf(wa),
+    last_message_at: info.lastMessageAt || null, created_at: new Date() }) });
+  return id;
 }
 
 /** Someone sent a message in a group: make sure they're a contact and a member of that group. */
